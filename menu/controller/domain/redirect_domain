@@ -73,21 +73,28 @@ _destroy_redirect_domain() {
         clear
         printf "%s\n" "${RED}Huy thao tac.${NC}"
     else
-        rm -rf "${REDIRECT_DIR}"/"${redirect_domain}".conf
-        rm -rf "/root/.acme.sh/${redirect_domain}"
+        nginx_bak_begin || return 1
+        if ! nginx_bak_track "${REDIRECT_DIR}/${redirect_domain}.conf"; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+            return 1
+        fi
 
-        if nginx -t; then
-            systemctl reload nginx
+        rm -rf "${REDIRECT_DIR}"/"${redirect_domain:?}".conf || { nginx_bak_rollback; return 1; }
+
+        if nginx_safe_reload reload; then
+            if [ -d "/root/.acme.sh/${redirect_domain}" ]; then
+                rm -rf "/root/.acme.sh/${redirect_domain:?}"
+            fi
             if grep -q "^network_mode=tunnel" "${FILE_INFO}" 2>/dev/null; then
                 bash /var/hostvn/menu/tunnel/cf_tunnel.sh del-dns "${redirect_domain}" >/dev/null 2>&1
             fi
             clear
             printf "%s\n" "${GREEN}Xoa Redirect domain thanh cong.${NC}"
         else
-            clear
-            nginx -t
             printf "%s\n" "${RED}${lang_error_vhost}${NC}"
             printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
         fi
     fi
 }
@@ -139,11 +146,22 @@ _create_redirect_vhost() {
             protocol="https://"
         fi
 
-        cat >>"${REDIRECT_DIR}/${redirect_domain}.conf" <<END
+        nginx_bak_begin || return 1
+        if ! nginx_bak_track "${REDIRECT_DIR}/${redirect_domain}.conf"; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+            return 1
+        fi
+
+        if ! cat >>"${REDIRECT_DIR}/${redirect_domain}.conf" <<END
 ˙
 END
-        if nginx -t; then
-            systemctl reload nginx
+        then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}Tao cau hinh Redirect Domain that bai.${NC}"
+            return 1
+        fi
+        if nginx_safe_reload reload; then
             # Che do Cloudflare Tunnel: hostname nay can ban ghi DNS rieng
             if grep -q "^network_mode=tunnel" "${FILE_INFO}" 2>/dev/null; then
                 bash /var/hostvn/menu/tunnel/cf_tunnel.sh add-dns "${redirect_domain}" >/dev/null 2>&1
@@ -151,10 +169,9 @@ END
             clear
             printf "%s\n" "${GREEN}Tao Redirect Domain thanh cong.${NC}"
         else
-            clear
-            nginx -t
             printf "%s\n" "${RED}Loi cau hinh vHost Nginx. Vui long kiem tra lai.${NC}"
             printf "%s\n" "${RED}Ban co the su dung menu Rewrite Config (1 - 5) neu khong the tu sua loi.${NC}"
+            return 1
         fi
     fi
 }

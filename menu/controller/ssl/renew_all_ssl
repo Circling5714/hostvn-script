@@ -36,20 +36,32 @@ _confirm_renew(){
 }
 
 _remove_ssl_cert(){
-    rm -rf "${SSL_DIR}"/"${domain}"/key.pem
-    rm -rf "${SSL_DIR}"/"${domain}"/cert.pem
-    rm -rf /root/.acme.sh/"${domain}"
-    sed -i '/https.conf/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate_key/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate /etc/nginx/ssl/server/server.crt;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate_key /etc/nginx/ssl/server/server.key;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a\\    #error_page 404 /hvn_404.html;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a\\    # return 404;" "${VHOST_DIR}"/"${domain}".conf
+    [ -n "${domain}" ] || return 1
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem" || {
+        nginx_bak_rollback
+        return 1
+    }
+    rm -f "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem"
+    rm -rf "/root/.acme.sh/${domain:?}"
+    if ! sed -i '/https.conf/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i '/ssl_certificate/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i '/ssl_certificate_key/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a ssl_certificate /etc/nginx/ssl/server/server.crt;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a ssl_certificate_key /etc/nginx/ssl/server/server.key;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a\\    #error_page 404 /hvn_404.html;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a\\    # return 404;" "${VHOST_DIR}/${domain}.conf"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Loi cap nhat vhost cho ${domain} khi xoa SSL cu.${NC}"
+        return 1
+    fi
 
-    if nginx -t; then
-        _restart_service
+    if nginx_safe_reload stack; then
         clear
+        return 0
+    else
+        printf "%s\n" "${RED}Loi reload Nginx cho ${domain} khi xoa SSL cu.${NC}"
+        return 1
     fi
 }
 
@@ -79,57 +91,81 @@ _install_acme_if_not_exists(){
 _renew_ssl() {
     _install_acme_if_not_exists
 
-    _remove_ssl_cert
+    _remove_ssl_cert || return 1
 
     /root/.acme.sh/acme.sh --cron --home /root/.acme.sh --server letsencrypt --force
 
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem" || {
+        nginx_bak_rollback
+        return 1
+    }
+
     if [ ! -d "${SSL_DIR}/${domain}" ]; then
-        mkdir -p "${SSL_DIR}"/"${domain}"
+        mkdir -p "${SSL_DIR}/${domain}" || {
+            nginx_bak_rollback
+            return 1
+        }
     fi
 
-    if [ -f "${SSL_DIR}/${domain}/key.pem" ]; then
-        rm -rf "${SSL_DIR}"/"${domain}"/key.pem
-    fi
-
-    if [ -f "${SSL_DIR}/${domain}/cert.pem" ]; then
-        rm -rf "${SSL_DIR}"/"${domain}"/cert.pem
-    fi
+    rm -f "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem"
 
     /root/.acme.sh/acme.sh --install-cert -d "${domain}" \
-        --key-file "${SSL_DIR}"/"${domain}"/key.pem \
-        --fullchain-file "${SSL_DIR}"/"${domain}"/cert.pem
+        --key-file "${SSL_DIR}/${domain}/key.pem" \
+        --fullchain-file "${SSL_DIR}/${domain}/cert.pem" || {
+        nginx_bak_rollback
+        return 1
+    }
 }
 
 _edit_vhost() {
-    sed -i '/https.conf/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}"/"${domain}".conf
-
-    sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/error_page 404/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate_key/d' "${VHOST_DIR}"/"${domain}".conf
-
-    sed -i "/listen 443/a ssl_certificate ${SSL_DIR}/${domain}/cert.pem;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;" "${VHOST_DIR}"/"${domain}".conf
+    sed -i '/https.conf/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/return 404;/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/error_page 404/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/ssl_certificate/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/ssl_certificate_key/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "/listen 443/a ssl_certificate ${SSL_DIR}/${domain}/cert.pem;" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "/listen 443/a ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;" "${VHOST_DIR}/${domain}.conf"
 }
 
 _run(){
+    local overall_rc=0
     if [[ "$(ls -A "${USER_DIR}")" ]]; then
         _cd_dir "${USER_DIR}"
         for entry in .*.conf; do
             domain=${entry/./}
             domain=${domain//.conf/}
             if [ "$domain" != '*' ]; then
-                _renew_ssl
+                if ! _renew_ssl; then
+                    printf "%s\n" "${RED}Gia han SSL cho ${domain} that bai.${NC}"
+                    overall_rc=1
+                    continue
+                fi
                 if [[ -f "${SSL_DIR}/${domain}/key.pem" && -f "${SSL_DIR}/${domain}/cert.pem" && -s "${SSL_DIR}/${domain}/key.pem" && -s "${SSL_DIR}/${domain}/cert.pem" ]]; then
-                    _edit_vhost
-                    service nginx reload
+                    if ! _edit_vhost; then
+                        nginx_bak_rollback
+                        printf "%s\n" "${RED}Loi cap nhat vhost khi gia han SSL cho ${domain}.${NC}"
+                        overall_rc=1
+                        continue
+                    fi
+                    if ! nginx_safe_reload reload; then
+                        printf "%s\n" "${RED}Reload Nginx that bai khi gia han SSL cho ${domain}.${NC}"
+                        overall_rc=1
+                        continue
+                    fi
+                else
+                    nginx_bak_rollback
+                    printf "%s\n" "${RED}Khong tim thay chung chi SSL hop le cho ${domain} sau khi gia han.${NC}"
+                    overall_rc=1
+                    continue
                 fi
             fi
         done
     else
         printf "%s\n" "${RED}${EMPTY_DOMAIN}${NC}"
     fi
+    return "${overall_rc}"
 }
 
 ALERT=''

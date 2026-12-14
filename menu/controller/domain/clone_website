@@ -209,18 +209,19 @@ _copy_htpasswd() {
 }
 
 _copy_vhost() {
-    rm -rf "${VHOST_DIR}"/"${clone_domain}".conf
-    cp "${VHOST_DIR}"/"${source_domain}".conf "${VHOST_DIR}"/"${clone_domain}".conf
+    local domain=""
+    rm -rf "${VHOST_DIR}"/"${clone_domain:?}".conf || { nginx_bak_rollback; return 1; }
+    cp "${VHOST_DIR}"/"${source_domain}".conf "${VHOST_DIR}"/"${clone_domain}".conf || { nginx_bak_rollback; return 1; }
 
-    sed -i "s|${source_domain}|${clone_domain}|g" "${VHOST_DIR}"/"${clone_domain}".conf
-    sed -i "s|${user_source}|${user_clone}|g" "${VHOST_DIR}"/"${clone_domain}".conf
-    sed -i '/htpasswd.conf/d' "${VHOST_DIR}"/"${clone_domain}".conf
-    sed -i '/protect_dir.conf/d' "${VHOST_DIR}"/"${clone_domain}".conf
+    sed -i "s|${source_domain}|${clone_domain}|g" "${VHOST_DIR}"/"${clone_domain}".conf || { nginx_bak_rollback; return 1; }
+    sed -i "s|${user_source}|${user_clone}|g" "${VHOST_DIR}"/"${clone_domain}".conf || { nginx_bak_rollback; return 1; }
+    sed -i '/htpasswd.conf/d' "${VHOST_DIR}"/"${clone_domain}".conf || { nginx_bak_rollback; return 1; }
+    sed -i '/protect_dir.conf/d' "${VHOST_DIR}"/"${clone_domain}".conf || { nginx_bak_rollback; return 1; }
 
     check_source_domain_keys_zone=$(grep -w "${user_source}" "${NGINX_CONF_DIR}/extra/nginx_cache.conf")
 
     if [ -n "${check_source_domain_keys_zone}" ]; then
-        cat >>"${NGINX_CONF_DIR}/extra/nginx_cache.conf" <<END
+        cat >>"${NGINX_CONF_DIR}/extra/nginx_cache.conf" <<END || { nginx_bak_rollback; return 1; }
 fastcgi_cache_path /home/${user_clone}/${clone_domain}/cache levels= keys_zone=${user_clone}:100m max_size=1G inactive=60m;
 END
         if [ ! -d "/home/${user_clone}/${clone_domain}/cache" ]; then
@@ -229,7 +230,7 @@ END
         fi
     fi
 
-    if [[ -f "${SSL_DIR}/${domain}/key.pem" && -f "${SSL_DIR}/${domain}/cert.pem" && -s "${SSL_DIR}/${domain}/key.pem" && -s "${SSL_DIR}/${domain}/cert.pem" ]]; then
+    if [[ -n "${domain:-}" && -f "${SSL_DIR}/${domain}/key.pem" && -f "${SSL_DIR}/${domain}/cert.pem" && -s "${SSL_DIR}/${domain}/key.pem" && -s "${SSL_DIR}/${domain}/cert.pem" ]]; then
         expired_date=$(echo "(" "$(date -d "$(openssl x509 -in "${SSL_DIR}"/"${domain}"/cert.pem -text -noout | grep "Not After" | cut -c 25-)" +%s)" - "$(date -d "now" +%s)" ")" / 86400 | bc)
         if [[ -n ${expired_date} && ${expired_date} -gt 0 ]]; then
             sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
@@ -246,7 +247,7 @@ END
         fi
     fi
 
-    if [[ -f "${SSL_DIR}/${domain}/paid/key.pem" && -f "${SSL_DIR}/${domain}/paid/cert.pem" && -s "${SSL_DIR}/${domain}/paid/key.pem" && -s "${SSL_DIR}/${domain}/paid/cert.pem" ]]; then
+    if [[ -n "${domain:-}" && -f "${SSL_DIR}/${domain}/paid/key.pem" && -f "${SSL_DIR}/${domain}/paid/cert.pem" && -s "${SSL_DIR}/${domain}/paid/key.pem" && -s "${SSL_DIR}/${domain}/paid/cert.pem" ]]; then
         expired_date=$(echo "(" "$(date -d "$(openssl x509 -in "${SSL_DIR}"/"${domain}"/paid/cert.pem -text -noout | grep "Not After" | cut -c 25-)" +%s)" - "$(date -d "now" +%s)" ")" / 86400 | bc)
         if [[ -n ${expired_date} && ${expired_date} -gt 0 ]]; then
             sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
@@ -287,17 +288,23 @@ _run() {
             _copy_db
             _change_url_if_is_wordpress
             _copy_htpasswd
-            _copy_vhost
+
+            nginx_bak_begin || return 1
+            if ! nginx_bak_track "${VHOST_DIR}/${clone_domain}.conf" "${NGINX_CONF_DIR}/extra/nginx_cache.conf"; then
+                nginx_bak_rollback
+                printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+                return 1
+            fi
+
+            _copy_vhost || return 1
             clear
-            if nginx -t; then
-                _restart_service
+            if nginx_safe_reload stack; then
                 clear
                 printf "%s\n" "${GREEN}Clone website thanh cong.${NC}"
             else
-                clear
-                nginx -t
                 printf "%s\n" "${RED}${lang_error_vhost}${NC}"
                 printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+                return 1
             fi
         else
             clear

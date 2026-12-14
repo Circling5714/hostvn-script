@@ -129,10 +129,11 @@ _confirm_disable_cache() {
 _enable_cache() {
     if [ -d "/home/${user}/${domain}/public_html/wp-content/plugins/woocommerce" ]; then
         if [ ! -f "${NGINX_CONF_DIR}/php/${domain}/php_cache_woo.conf" ]; then
+            mkdir -p "${NGINX_CONF_DIR}/php/${domain}" || { nginx_bak_rollback; return 1; }
             if [ -f "${CUSTOM_DIR}/php_cache_woo.conf" ]; then
-                cp "${CUSTOM_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_php_cache_woocache.conf
+                cp "${CUSTOM_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf || { nginx_bak_rollback; return 1; }
             else
-                cp "${TEMPLATE_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf
+                cp "${TEMPLATE_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf || { nginx_bak_rollback; return 1; }
             fi
         fi
 
@@ -150,9 +151,9 @@ _enable_cache() {
             fi
         fi
 
-        sed -i "s|php_no_cache.conf|php_cache_woo.conf|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|php_no_cache.conf|php_cache_woo.conf|g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
     else
-        sed -i "s|php_no_cache.conf|php_cache.conf|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|php_no_cache.conf|php_cache.conf|g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
     fi
 
     if [ ! -d "/home/${user}/${domain}/cache" ]; then
@@ -165,11 +166,11 @@ _enable_cache() {
     if [ -z "${check_keys_zone}" ]; then
         check_cache_level=$(grep -w "levels=1:2" "${NGINX_CONF_DIR}/extra/nginx_cache.conf")
         if [ -z "${check_cache_level}" ]; then
-            cat >>"${NGINX_CONF_DIR}/extra/nginx_cache.conf" <<END
+            cat >>"${NGINX_CONF_DIR}/extra/nginx_cache.conf" <<END || { nginx_bak_rollback; return 1; }
 fastcgi_cache_path /home/${user}/${domain}/cache levels=1:2 keys_zone=${user}:100m max_size=1G inactive=60m;
 END
         else
-            cat >>"${NGINX_CONF_DIR}/extra/nginx_cache.conf" <<END
+            cat >>"${NGINX_CONF_DIR}/extra/nginx_cache.conf" <<END || { nginx_bak_rollback; return 1; }
 fastcgi_cache_path /home/${user}/${domain}/cache levels= keys_zone=${user}:100m max_size=1G inactive=60m;
 END
         fi
@@ -180,11 +181,11 @@ END
 
 _disable_cache() {
     check_php_cache_woo=$(grep -w "php_cache_woo.conf" "${VHOST_DIR}/${domain}.conf")
-    sed -i "/${user}/d" "${NGINX_CONF_DIR}"/extra/nginx_cache.conf
+    sed -i "/${user}/d" "${NGINX_CONF_DIR}"/extra/nginx_cache.conf || { nginx_bak_rollback; return 1; }
     if [ -n "${check_php_cache_woo}" ]; then
-        sed -i "s|php_cache_woo.conf|php_no_cache.conf|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|php_cache_woo.conf|php_no_cache.conf|g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
     else
-        sed -i "s|php_cache.conf|php_no_cache.conf|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|php_cache.conf|php_no_cache.conf|g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
     fi
 
     notify="Tat Nginx Cache thanh cong."
@@ -194,33 +195,50 @@ _run() {
     if [ "${action}" == "enable" ]; then
         _confirm_enable_cache
         if [[ "${prompt_enable_cache}" =~ ^([yY])$ ]]; then
-            _enable_cache
+            nginx_bak_begin || return 1
+            if ! nginx_bak_track \
+                "${VHOST_DIR}/${domain}.conf" \
+                "${NGINX_CONF_DIR}/extra/nginx_cache.conf" \
+                "${NGINX_CONF_DIR}/php/${domain}/php_cache_woo.conf"; then
+                nginx_bak_rollback
+                printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+                return 1
+            fi
+            _enable_cache || return 1
         else
             ALERT=$(printf "%s\n" "${RED}Huy thao tac.${NC}")
         fi
     elif [ "${action}" == "disable" ]; then
         _confirm_disable_cache
         if [[ "${prompt_disable_cache}" =~ ^([yY])$ ]]; then
-            _disable_cache
-            rm -rf /home/"${user}"/"${domain}"/cache/*
+            nginx_bak_begin || return 1
+            if ! nginx_bak_track \
+                "${VHOST_DIR}/${domain}.conf" \
+                "${NGINX_CONF_DIR}/extra/nginx_cache.conf"; then
+                nginx_bak_rollback
+                printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+                return 1
+            fi
+            _disable_cache || return 1
         else
             ALERT=$(printf "%s\n" "${RED}Huy thao tac.${NC}")
         fi
     else
-        rm -rf /home/"${user}"/"${domain}"/cache/*
+        rm -rf /home/"${user:?}"/"${domain:?}"/cache/*
         notify="Xoa cache thanh cong."
     fi
 
     if [ -z "${ALERT}" ]; then
-        if nginx -t; then
-            _restart_service
+        if nginx_safe_reload stack; then
+            if [ "${action}" == "disable" ] && [ -n "${user}" ] && [ -n "${domain}" ]; then
+                rm -rf /home/"${user:?}"/"${domain:?}"/cache/*
+            fi
             clear
             printf "%s\n" "${GREEN}${notify}${NC}"
         else
-            clear
-            nginx -t
             printf "%s\n" "${RED}${lang_error_vhost}${NC}"
             printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
         fi
     else
         clear

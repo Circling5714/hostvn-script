@@ -43,6 +43,7 @@ _select_action() {
 
 _run() {
     user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
+    local did_edit=0
 
     if [ "${action}" == "enable" ]; then
         read -r -p "Nhap vao duong dan muon bao ve (VD: /upload, /upload/image): " path
@@ -64,11 +65,21 @@ _run() {
                 echo "htpasswd_passwd=${htpasswd_passwd}" >>"${USER_DIR}"/."${domain}".conf
             fi
 
-            cat >>"/home/${user}/${domain}/htpasswd/protect_folder/.protect.list" <<END
+            nginx_bak_begin || return 1
+            if ! nginx_bak_track \
+                "${VHOST_DIR}/${domain}.conf" \
+                "/home/${user}/${domain}/htpasswd/protect_folder/protect_dir.conf" \
+                "/home/${user}/${domain}/htpasswd/protect_folder/.protect.list"; then
+                nginx_bak_rollback
+                printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+                return 1
+            fi
+
+            cat >>"/home/${user}/${domain}/htpasswd/protect_folder/.protect.list" <<END || { nginx_bak_rollback; return 1; }
 $path
 END
 
-            cat >>"/home/${user}/${domain}/htpasswd/protect_folder/protect_dir.conf" <<END
+            cat >>"/home/${user}/${domain}/htpasswd/protect_folder/protect_dir.conf" <<END || { nginx_bak_rollback; return 1; }
 location $path {
     auth_basic "Prohibited Area";
     auth_basic_user_file /home/${user}/${domain}/htpasswd/protect_folder/.htpasswd;
@@ -77,7 +88,7 @@ END
 
             check_protect_dir_conf_exists=$(grep -w "protect_dir.conf" "${VHOST_DIR}/${domain}.conf")
             if [ -z "${check_protect_dir_conf_exists}" ]; then
-                sed -i "/server_name/a include /home/${user}/${domain}/htpasswd/protect_folder/protect_dir.conf;" "${VHOST_DIR}"/"${domain}".conf
+                sed -i "/server_name/a include /home/${user}/${domain}/htpasswd/protect_folder/protect_dir.conf;" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
             fi
 
             htpasswd_user=$(grep -w "htpasswd_user" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
@@ -86,6 +97,7 @@ END
             notify="Cau hinh bao ve thu muc thanh cong."
             user_notify="User bao ve thu muc: ${htpasswd_user}"
             pwd_notify="Mat khau bao ve thu muc: ${htpasswd_passwd}"
+            did_edit=1
         fi
     elif
         [ "${action}" == 'password' ]
@@ -96,10 +108,11 @@ END
         else
             htpasswd_user=$(grep -w "htpasswd_user" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
             read -r -p "Nhap vao mat khau moi: " new_pass
-            rm -rf /home/"${user}"/"${domain}"/htpasswd/protect_folder/.htpasswd
+            rm -rf /home/"${user:?}"/"${domain:?}"/htpasswd/protect_folder/.htpasswd
             htpasswd -b -c /home/"${user}"/"${domain}"/htpasswd/protect_folder/.htpasswd "${htpasswd_user}" "${new_pass}"
             clear
             notify="Doi mat khau thanh cong."
+            did_edit=1
         fi
     else
         if [ ! -f "/home/${user}/${domain}/htpasswd/protect_folder/.protect.list" ]; then
@@ -144,16 +157,26 @@ END
                     new_protect_dir=$(cat /home/"${user}"/"${domain}"/htpasswd/protect_folder/protect_dir.conf | sed "/^location ${path_regex} {$/,/}$/d")
 
                     if [ -n "${new_protect_dir}" ]; then
-                        rm -rf /home/"${user}"/"${domain}"/htpasswd/protect_folder/protect_dir.conf
-                        cat >>"/home/${user}/${domain}/htpasswd/protect_folder/protect_dir.conf" <<END
+                        nginx_bak_begin || return 1
+                        if ! nginx_bak_track \
+                            "${VHOST_DIR}/${domain}.conf" \
+                            "/home/${user}/${domain}/htpasswd/protect_folder/protect_dir.conf" \
+                            "/home/${user}/${domain}/htpasswd/protect_folder/.protect.list"; then
+                            nginx_bak_rollback
+                            printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+                            return 1
+                        fi
+                        rm -rf /home/"${user:?}"/"${domain:?}"/htpasswd/protect_folder/protect_dir.conf || { nginx_bak_rollback; return 1; }
+                        cat >>"/home/${user}/${domain}/htpasswd/protect_folder/protect_dir.conf" <<END || { nginx_bak_rollback; return 1; }
 $new_protect_dir
 END
                         path=${path/\//}
                         path=$(echo "$path" | sed -e 's/\/$//')
-                        sed -i "/${path}/d" /home/"${user}"/"${domain}"/htpasswd/protect_folder/.protect.list
+                        sed -i "/${path}/d" /home/"${user}"/"${domain}"/htpasswd/protect_folder/.protect.list || { nginx_bak_rollback; return 1; }
 
                         clear
                         notify="Xoa bao ve thu muc thanh cong."
+                        did_edit=1
                     else
                         clear
                         notify="Da xay ra loi. Vui long thu lai."
@@ -163,20 +186,24 @@ END
         fi
     fi
 
-    if nginx -t; then
-        systemctl reload nginx
-        clear
-        printf "%s\n" "${GREEN}${notify}${NC}"
-        if [ -n "${user_notify}" ]; then
-            printf "%s\n" "${GREEN}${user_notify}${NC}"
-        fi
-        if [ -n "${pwd_notify}" ]; then
-            printf "%s\n" "${GREEN}${pwd_notify}${NC}"
+    if [ "${did_edit}" -eq 1 ]; then
+        if nginx_safe_reload reload; then
+            clear
+            printf "%s\n" "${GREEN}${notify}${NC}"
+            if [ -n "${user_notify}" ]; then
+                printf "%s\n" "${GREEN}${user_notify}${NC}"
+            fi
+            if [ -n "${pwd_notify}" ]; then
+                printf "%s\n" "${GREEN}${pwd_notify}${NC}"
+            fi
+        else
+            printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+            printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
         fi
     else
-        nginx -t
-        printf "%s\n" "${RED}${lang_error_vhost}${NC}"
-        printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        clear
+        printf "%s\n" "${GREEN}${notify}${NC}"
     fi
 }
 

@@ -329,10 +329,13 @@ _create_php_conf() {
 _create_vhost() {
     clear
     printf "%s\n" "Cau hinh Nginx vHost..."
+    nginx_bak_begin || return 1
     _cd_dir "${USER_DIR}"
     for entry_user in .*.conf; do
+        [ -f "${entry_user}" ] || continue
         domain=${entry_user/./}
         domain=${domain//.conf/}
+        [ -n "${domain}" ] || continue
         user=$(grep -w "username" "${entry_user}" | cut -f2 -d'=')
         plugin_seo=$(grep -w "plugin_seo" "${entry_user}" | cut -f2 -d'=')
         plugin_cache=$(grep -w "plugin_cache" "${entry_user}" | cut -f2 -d'=')
@@ -341,48 +344,54 @@ _create_vhost() {
         check_laravel=$(grep -w "public_html/public" /home/move_vps/nginx_conf/conf.d/"${domain}".conf)
         check_cakephp=$(grep -w "public_html/webroot" /home/move_vps/nginx_conf/conf.d/"${domain}".conf)
 
-        rm -rf "${VHOST_DIR}"/"$domain".conf
+        if ! nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${NGINX_CONF_DIR}/php/${domain}"; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+            return 1
+        fi
+
+        rm -rf "${VHOST_DIR}"/"${domain:?}".conf || { nginx_bak_rollback; return 1; }
 
         if [ -n "${check_magento}" ]; then
-            cp "${TEMPLATE_DIR}"/magento2.conf "${VHOST_DIR}"/"$domain".conf
+            cp "${TEMPLATE_DIR}"/magento2.conf "${VHOST_DIR}"/"$domain".conf || { nginx_bak_rollback; return 1; }
         elif [ -n "${check_nodejs}" ]; then
-            cp "${TEMPLATE_DIR}"/nodejs.conf "${VHOST_DIR}"/"$domain".conf
+            cp "${TEMPLATE_DIR}"/nodejs.conf "${VHOST_DIR}"/"$domain".conf || { nginx_bak_rollback; return 1; }
             notify="Ban phai rewrite config tai menu 1 - 5 voi website su dung Nodejs de dam bao hoat dong on dinh."
         elif [ -n "${check_laravel}" ]; then
-            cp "${TEMPLATE_DIR}"/laravel.conf "${VHOST_DIR}"/"$domain".conf
+            cp "${TEMPLATE_DIR}"/laravel.conf "${VHOST_DIR}"/"$domain".conf || { nginx_bak_rollback; return 1; }
         elif [ -n "${check_cakephp}" ]; then
-            cp "${TEMPLATE_DIR}"/cakephp.conf "${VHOST_DIR}"/"$domain".conf
+            cp "${TEMPLATE_DIR}"/cakephp.conf "${VHOST_DIR}"/"$domain".conf || { nginx_bak_rollback; return 1; }
         elif [[ -n "${plugin_seo}" || -n "${plugin_cache}" ]]; then
-            cp "${TEMPLATE_DIR}"/wordpress.conf "${VHOST_DIR}"/"$domain".conf
+            cp "${TEMPLATE_DIR}"/wordpress.conf "${VHOST_DIR}"/"$domain".conf || { nginx_bak_rollback; return 1; }
             if [[ -n "${plugin_seo}" && -f "${NGINX_CONF_DIR}/wordpress/${plugin_seo}.conf" ]]; then
-                sed -i "s|PLUGIN_SEO|include ${NGINX_CONF_DIR}/wordpress/${plugin_seo}.conf|g" "${VHOST_DIR}"/"$domain".conf
+                sed -i "s|PLUGIN_SEO|include ${NGINX_CONF_DIR}/wordpress/${plugin_seo}.conf|g" "${VHOST_DIR}"/"$domain".conf || { nginx_bak_rollback; return 1; }
             else
-                sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}"/"${domain}".conf
+                sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
                 notify="Ban can cau hinh lại Nginx config cho plugin Seo."
             fi
             if [[ -n "${plugin_cache}" && -f "${NGINX_CONF_DIR}/wordpress/${plugin_cache}.conf" ]]; then
-                sed -i "s|PLUGIN_CACHE|include ${NGINX_CONF_DIR}/wordpress/${plugin_cache}.conf|g" "${VHOST_DIR}"/"$domain".conf
+                sed -i "s|PLUGIN_CACHE|include ${NGINX_CONF_DIR}/wordpress/${plugin_cache}.conf|g" "${VHOST_DIR}"/"$domain".conf || { nginx_bak_rollback; return 1; }
             else
-                sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}"/"${domain}".conf
+                sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
                 notify="Ban can cau hinh lai Nginx config cho plugin Cache."
             fi
         else
-            cp "${TEMPLATE_DIR}"/default.conf "${VHOST_DIR}"/"$domain".conf
-            sed -i "s|WEBSITE_SOURCE|default|g" "${VHOST_DIR}"/"$domain".conf
+            cp "${TEMPLATE_DIR}"/default.conf "${VHOST_DIR}"/"$domain".conf || { nginx_bak_rollback; return 1; }
+            sed -i "s|WEBSITE_SOURCE|default|g" "${VHOST_DIR}"/"$domain".conf || { nginx_bak_rollback; return 1; }
             notify="Neu ma nguon cua ban su dung khong phai WordpPress, Laravel, cakephp, Magento"
             notify2="ban nen chay chuc nang rewrite config tai menu 1 - 5 de dam bao website hoat dong on dinh."
         fi
 
-        mkdir -p "${NGINX_CONF_DIR}"/php/"${domain}"
-        cp "${TEMPLATE_DIR}"/php_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"
-        cp "${TEMPLATE_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}"
-        cp "${TEMPLATE_DIR}"/php_no_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"
+        mkdir -p "${NGINX_CONF_DIR}"/php/"${domain}" || { nginx_bak_rollback; return 1; }
+        cp "${TEMPLATE_DIR}"/php_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}" || { nginx_bak_rollback; return 1; }
+        cp "${TEMPLATE_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}" || { nginx_bak_rollback; return 1; }
+        cp "${TEMPLATE_DIR}"/php_no_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}" || { nginx_bak_rollback; return 1; }
 
-        sed -i "s|WEBSITE_USER|${user}|g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache.conf
-        sed -i "s|WEBSITE_USER|${user}|g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf
-        sed -i "s|WEBSITE_USER|${user}|g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_no_cache.conf
-        sed -i '/HTPASSWD/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|WEBSITE_USER|${user}|g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache.conf || { nginx_bak_rollback; return 1; }
+        sed -i "s|WEBSITE_USER|${user}|g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf || { nginx_bak_rollback; return 1; }
+        sed -i "s|WEBSITE_USER|${user}|g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_no_cache.conf || { nginx_bak_rollback; return 1; }
+        sed -i '/HTPASSWD/d' "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
+        sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
     done
 }
 
@@ -497,7 +506,7 @@ _run() {
                 if [ "${os}" == "centos" ]; then
                     _create_user_config
                     _create_php_conf
-                    _create_vhost
+                    _create_vhost || return 1
                 fi
                 _create_linux_user
 
@@ -544,8 +553,9 @@ _run() {
                     systemctl restart php"${php2_version}"-fpm
                 fi
 
-                if nginx -t; then
-                    systemctl reload nginx
+                if ! nginx_safe_reload reload; then
+                    printf "%s\n" "${RED}Loi cau hinh Nginx. Vui long kiem tra lai.${NC}"
+                    return 1
                 fi
 
                 systemctl restart mariadb

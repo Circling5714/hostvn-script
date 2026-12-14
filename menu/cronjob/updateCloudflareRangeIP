@@ -10,20 +10,78 @@
 #  Please do not copy under any circumstance for commercial reason!  #
 ######################################################################
 
-rm -rf /etc/nginx/extra/cloudflare.conf
+if [ -f "${HOSTVN_MENU_DIR:-/var/hostvn/menu}/helpers/variable_common" ]; then
+    source "${HOSTVN_MENU_DIR:-/var/hostvn/menu}/helpers/variable_common"
+else
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+fi
+if [ ! -f "${HOSTVN_MENU_DIR:-/var/hostvn/menu}/helpers/function" ]; then
+    printf '%s\n' "HOSTVN_NGINX_ERROR: Missing helpers/function" >&2
+    exit 1
+fi
+source "${HOSTVN_MENU_DIR:-/var/hostvn/menu}/helpers/function"
 
-cat >>"/etc/nginx/extra/cloudflare.conf" <<EOCF
-real_ip_header X-Forwarded-For;
-EOCF
+CF_CONF="${HOSTVN_CF_CONF:-/etc/nginx/extra/cloudflare.conf}"
+tmp_v4=$(mktemp) || exit 1
+tmp_v6=$(mktemp) || { rm -f "${tmp_v4}"; exit 1; }
+tmp_conf=$(mktemp) || { rm -f "${tmp_v4}" "${tmp_v6}"; exit 1; }
+trap 'rm -f "${tmp_v4}" "${tmp_v6}" "${tmp_conf}"' EXIT
 
-for ipv4 in `curl https://www.cloudflare.com/ips-v4` ; do
-    cat >> "/etc/nginx/extra/cloudflare.conf" <<EOcf_ipv4
-set_real_ip_from $ipv4;
-EOcf_ipv4
-done
+curl -fsS --max-time 15 "https://www.cloudflare.com/ips-v4" -o "${tmp_v4}" || {
+    printf '%s\n' "HOSTVN_NGINX_ERROR: Khong tai duoc danh sach IPv4 Cloudflare." >&2
+    exit 1
+}
+curl -fsS --max-time 15 "https://www.cloudflare.com/ips-v6" -o "${tmp_v6}" || {
+    printf '%s\n' "HOSTVN_NGINX_ERROR: Khong tai duoc danh sach IPv6 Cloudflare." >&2
+    exit 1
+}
 
-for ipv6 in `curl https://www.cloudflare.com/ips-v6` ; do
-    cat >> "/etc/nginx/extra/cloudflare.conf" <<EOcf_ipv6
-set_real_ip_from $ipv6;
-EOcf_ipv6
-done
+v4_list=()
+while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%$'\r'}"
+    [ -z "${line}" ] && continue
+    if [[ ! "${line}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]]; then
+        printf '%s\n' "HOSTVN_NGINX_ERROR: Du lieu IPv4 Cloudflare khong hop le: ${line}" >&2
+        exit 1
+    fi
+    v4_list+=("${line}")
+done < "${tmp_v4}"
+
+v6_list=()
+while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%$'\r'}"
+    [ -z "${line}" ] && continue
+    if [[ ! "${line}" =~ ^[0-9a-fA-F]*:[0-9a-fA-F:]+(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$ ]]; then
+        printf '%s\n' "HOSTVN_NGINX_ERROR: Du lieu IPv6 Cloudflare khong hop le: ${line}" >&2
+        exit 1
+    fi
+    v6_list+=("${line}")
+done < "${tmp_v6}"
+
+if [ "${#v4_list[@]}" -eq 0 ] || [ "${#v6_list[@]}" -eq 0 ]; then
+    printf '%s\n' "HOSTVN_NGINX_ERROR: Danh sach IP Cloudflare rong." >&2
+    exit 1
+fi
+
+{
+    printf 'real_ip_header X-Forwarded-For;\n'
+    for ipv4 in "${v4_list[@]}"; do
+        printf 'set_real_ip_from %s;\n' "${ipv4}"
+    done
+    for ipv6 in "${v6_list[@]}"; do
+        printf 'set_real_ip_from %s;\n' "${ipv6}"
+    done
+} > "${tmp_conf}" || {
+    printf '%s\n' "HOSTVN_NGINX_ERROR: Khong ghi duoc file tam cau hinh Cloudflare." >&2
+    exit 1
+}
+chmod 644 "${tmp_conf}" || exit 1
+
+nginx_bak_begin || exit 1
+nginx_bak_track "${CF_CONF}" || { nginx_bak_rollback; exit 1; }
+if ! mkdir -p "$(dirname "${CF_CONF}")" || ! cp -f "${tmp_conf}" "${CF_CONF}"; then
+    nginx_bak_rollback
+    printf '%s\n' "HOSTVN_NGINX_ERROR: Khong ghi duoc ${CF_CONF}." >&2
+    exit 1
+fi
+nginx_safe_reload || exit 1

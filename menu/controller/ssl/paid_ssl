@@ -104,14 +104,19 @@ _create_crt(){
     if [[ "${prompt_delete_old_crt}" =~ ^([nN])$ ]]; then
         notify="${RED}${lang_cancel_action}${NC}"
     else
-        rm -rf "${SSL_DIR}"/"${domain}"/paid/cert.pem
+        nginx_bak_begin || return 1
+        nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${SSL_DIR}/${domain}/paid/cert.pem" "${SSL_DIR}/${domain}/paid/key.pem" || {
+            nginx_bak_rollback
+            return 1
+        }
+        rm -f "${SSL_DIR}/${domain}/paid/cert.pem"
         echo "Dien ma CRT va ma CA vao file."
         echo "De luu file hay bam CTRL + X va nhan ENTER sau đo bam tiep CTRL + O"
         echo "Dang mo trinh soan thao ...."
         sleep 3
         nano "${SSL_DIR}"/"${domain}"/paid/cert.pem
         notify="${GREEN}Tao file CRT thanh cong.${NC}"
-        _redirect_http_to_https
+        _redirect_http_to_https || return 1
     fi
 }
 
@@ -131,84 +136,112 @@ _create_key(){
     if [[ "${prompt_delete_old_key}" =~ ^([nN])$ ]]; then
         notify="${RED}${lang_cancel_action}${NC}"
     else
-        rm -rf "${SSL_DIR}"/"${domain}"/paid/key.pem
+        nginx_bak_begin || return 1
+        nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${SSL_DIR}/${domain}/paid/cert.pem" "${SSL_DIR}/${domain}/paid/key.pem" || {
+            nginx_bak_rollback
+            return 1
+        }
+        rm -f "${SSL_DIR}/${domain}/paid/key.pem"
         echo "Dien ma Private Key vao file."
         echo "De luu file hay bam CTRL + X va nhan ENTER sau đo bam tiep CTRL + O"
         echo "Dang mo trinh soan thao ...."
         sleep 3
         nano "${SSL_DIR}"/"${domain}"/paid/key.pem
         notify="${GREEN}Tao file Private Key thanh cong.${NC}"
-        _redirect_http_to_https
+        _redirect_http_to_https || return 1
     fi
 }
 
 _redirect_http_to_https(){
     if [[ -f "${SSL_DIR}/${domain}/paid/key.pem" && -f "${SSL_DIR}/${domain}/paid/cert.pem" && -s "${SSL_DIR}/${domain}/paid/key.pem" && -s "${SSL_DIR}/${domain}/paid/cert.pem" ]]; then
-        sed -i '/https.conf/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}"/"${domain}".conf
+        if [ -z "${_NGINX_BAK_DIR}" ] || [ ! -d "${_NGINX_BAK_DIR}" ]; then
+            nginx_bak_begin || return 1
+            nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${SSL_DIR}/${domain}/paid/cert.pem" "${SSL_DIR}/${domain}/paid/key.pem" || {
+                nginx_bak_rollback
+                return 1
+            }
+        fi
+        if ! sed -i '/https.conf/d' "${VHOST_DIR}/${domain}.conf" \
+            || ! sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}/${domain}.conf" \
+            || ! sed -i '/return 404;/d' "${VHOST_DIR}/${domain}.conf" \
+            || ! sed -i '/error_page 404/d' "${VHOST_DIR}/${domain}.conf" \
+            || ! sed -i '/ssl_certificate/d' "${VHOST_DIR}/${domain}.conf" \
+            || ! sed -i '/ssl_certificate_key/d' "${VHOST_DIR}/${domain}.conf" \
+            || ! sed -i "/listen 443/a ssl_certificate ${SSL_DIR}/${domain}/paid/cert.pem;" "${VHOST_DIR}/${domain}.conf" \
+            || ! sed -i "/listen 443/a ssl_certificate_key ${SSL_DIR}/${domain}/paid/key.pem;" "${VHOST_DIR}/${domain}.conf"; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+            printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
+        fi
 
-        sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i '/error_page 404/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i '/ssl_certificate/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i '/ssl_certificate_key/d' "${VHOST_DIR}"/"${domain}".conf
-
-        sed -i "/listen 443/a ssl_certificate ${SSL_DIR}/${domain}/paid/cert.pem;" "${VHOST_DIR}"/"${domain}".conf
-        sed -i "/listen 443/a ssl_certificate_key ${SSL_DIR}/${domain}/paid/key.pem;" "${VHOST_DIR}"/"${domain}".conf
-
-        if nginx -t; then
-            _restart_service
+        if nginx_safe_reload stack; then
             clear
             notify="${GREEN}Cau hinh thanh cong.${NC}"
         else
-            nginx -t
             printf "%s\n" "${RED}${lang_error_vhost}${NC}"
             printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
         fi
     else
+        nginx_bak_commit
         notify="${RED}Ban chua tao chung chi SSL. Vui long tao chung chi SSL truoc.${NC}"
     fi
 }
 
 _remove_ssl(){
-    sed -i '/https.conf/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate_key/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate /etc/nginx/ssl/server/server.crt;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate_key /etc/nginx/ssl/server/server.key;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a\\    #error_page 404 /hvn_404.html;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a\\    # return 404;" "${VHOST_DIR}"/"${domain}".conf
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" || {
+        nginx_bak_rollback
+        return 1
+    }
+    if ! sed -i '/https.conf/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i '/ssl_certificate/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i '/ssl_certificate_key/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a ssl_certificate /etc/nginx/ssl/server/server.crt;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a ssl_certificate_key /etc/nginx/ssl/server/server.key;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a\\    #error_page 404 /hvn_404.html;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a\\    # return 404;" "${VHOST_DIR}/${domain}.conf"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+        printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
+    fi
 
-    if nginx -t; then
-        _restart_service
+    if nginx_safe_reload stack; then
         clear
         notify="${GREEN}Cau hinh thanh cong.${NC}"
     else
-        nginx -t
         printf "%s\n" "${RED}${lang_error_vhost}${NC}"
         printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
     fi
 }
 
 _run(){
-    if [ ! -d "/etc/nginx/ssl/${domain}"/paid ]; then
-        mkdir -p "/etc/nginx/ssl/${domain}"/paid
+    local rc=0
+    if [ ! -d "/etc/nginx/ssl/${domain}/paid" ]; then
+        mkdir -p "/etc/nginx/ssl/${domain}/paid"
     fi
 
     if [ "${action}" == "create_csr" ]; then
-        _create_csr
+        _create_csr || rc=1
     elif [ "${action}" == "create_crt" ]; then
-        _create_crt
+        _create_crt || rc=1
     elif [ "${action}" == "remove_ssl" ]; then
-        _remove_ssl
+        _remove_ssl || rc=1
     else
-        _create_key
+        _create_key || rc=1
     fi
 
-    clear
-    printf "%s\n" "${notify}"
-    if [ -n "${notify2}" ]; then
-        printf "%s\n" "${notify2}"
+    if [ "${rc}" -eq 0 ]; then
+        clear
+        printf "%s\n" "${notify}"
+        if [ -n "${notify2}" ]; then
+            printf "%s\n" "${notify2}"
+        fi
     fi
+    return "${rc}"
 }
 
 action=""

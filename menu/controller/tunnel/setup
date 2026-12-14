@@ -150,7 +150,17 @@ EOF
     systemctl restart cloudflared >/dev/null 2>&1
 
     # Cau hinh nginx nhan dien IP that + an toan fail2ban
-    _config_real_ip
+    nginx_bak_begin || return 1
+    if ! nginx_bak_track "${REAL_IP_CONF}"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Khong the sao luu ${REAL_IP_CONF}.${NC}"
+        return 1
+    fi
+    if ! _config_real_ip; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Ghi cau hinh ${REAL_IP_CONF} that bai.${NC}"
+        return 1
+    fi
     _fail2ban_safety
 
     # Luu network_mode
@@ -163,7 +173,10 @@ EOF
     # Dong 80/443 (moi web qua tunnel)
     _close_inbound_web
 
-    nginx -t >/dev/null 2>&1 && systemctl reload nginx
+    if ! nginx_safe_reload reload; then
+        printf "%s\n" "${RED}Reload Nginx that bai khi bat Cloudflare Tunnel.${NC}"
+        return 1
+    fi
     sleep 2
 
     clear
@@ -191,7 +204,13 @@ _disable() {
     echo "network_mode=direct" >> "${FILE_INFO}"
 
     # Khoi phuc real_ip cho che do direct (dai IP Cloudflare)
-    cat > "${REAL_IP_CONF}" <<'EOF'
+    nginx_bak_begin || return 1
+    if ! nginx_bak_track "${REAL_IP_CONF}"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Khong the sao luu ${REAL_IP_CONF}.${NC}"
+        return 1
+    fi
+    if ! cat > "${REAL_IP_CONF}" <<'EOF'
 real_ip_header X-Forwarded-For;
 set_real_ip_from 173.245.48.0/20;
 set_real_ip_from 103.21.244.0/22;
@@ -209,6 +228,11 @@ set_real_ip_from 104.24.0.0/14;
 set_real_ip_from 172.64.0.0/13;
 set_real_ip_from 131.0.72.0/22;
 EOF
+    then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Khoi phuc cau hinh ${REAL_IP_CONF} that bai.${NC}"
+        return 1
+    fi
 
     # Mo lai 80/443
     if command -v ufw >/dev/null 2>&1; then
@@ -216,7 +240,10 @@ EOF
         ufw allow https >/dev/null 2>&1
         ufw allow 443/udp >/dev/null 2>&1
     fi
-    nginx -t >/dev/null 2>&1 && systemctl reload nginx
+    if ! nginx_safe_reload reload; then
+        printf "%s\n" "${RED}Reload Nginx that bai khi tat Cloudflare Tunnel.${NC}"
+        return 1
+    fi
     clear
     printf "%s\n" "${GREEN}Da tat Cloudflare Tunnel, tro ve che do Direct.${NC}"
     printf "%s\n" "${RED}Luu y: cac website can tro DNS (A record) ve IP VPS va cap lai SSL.${NC}"

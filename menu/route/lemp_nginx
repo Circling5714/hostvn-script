@@ -10,6 +10,8 @@
 #  Please do not copy under any circumstance for commercial reason!  #
 ######################################################################
 
+[ -f "${HOSTVN_MENU_DIR:-/var/hostvn/menu}/helpers/function" ] && source "${HOSTVN_MENU_DIR:-/var/hostvn/menu}/helpers/function"
+
 CHOICE=1
 
 nginx_v=$(
@@ -193,15 +195,14 @@ while [ "${CHOICE}" != "0" ]; do
         clear
         printf "%s\n" "${RED}${PROCESSING}${NC}"
         sleep 1
-        if nginx -t; then
-            systemctl restart nginx
+        if nginx_safe_reload restart; then
             clear
             printf "%s\n" "${GREEN}${lang_restart_nginx_success}${NC}"
             sleep 1
             echo
         else
-            nginx -t
             printf "%s\n" "${RED}${lang_nginx_config_error}${NC}"
+            sleep 2
         fi
 
         lemp_nginx
@@ -265,13 +266,10 @@ while [ "${CHOICE}" != "0" ]; do
         if [ -n "${TARGET_NGINX_VER}" ]; then
             clear
             if _build_nginx "${TARGET_NGINX_VER}"; then
-                if nginx -t; then
-                    systemctl restart nginx
+                if nginx_safe_reload restart; then
                     clear
                     printf "%s\n" "${GREEN}Update Nginx len ${TARGET_NGINX_VER} thanh cong!${NC}"
                 else
-                    clear
-                    nginx -t
                     printf "%s\n" "${RED}${lang_nginx_config_error}${NC}"
                 fi
             else
@@ -292,9 +290,16 @@ while [ "${CHOICE}" != "0" ]; do
         if _build_nginx "${NGINX_BUILD_TARGET}"; then
             # Chi tao nginx.conf neu file chua ton tai (tranh xoa mat cau hinh tuy bien cua user)
             if [ ! -f "/etc/nginx/nginx.conf" ]; then
+                if ! nginx_bak_begin || ! nginx_bak_track "/etc/nginx/nginx.conf"; then
+                    nginx_bak_commit
+                    printf "%s\n" "${RED}${lang_nginx_config_error}${NC}"
+                    sleep 2
+                    lemp_nginx
+                    continue
+                fi
                 CPU_CORES=$(grep -c "processor" /proc/cpuinfo)
                 MAX_CLIENT=$((CPU_CORES * 1024))
-                cat >"/etc/nginx/nginx.conf" <<EONGINXCONF
+                if ! cat >"/etc/nginx/nginx.conf" <<EONGINXCONF
 user nginx;
 worker_processes auto;
 worker_rlimit_nofile 260000;
@@ -380,15 +385,19 @@ http {
     include /etc/nginx/redirect/*.conf;
 }
 EONGINXCONF
+                then
+                    nginx_bak_rollback
+                    printf "%s\n" "${RED}${lang_nginx_config_error}${NC}"
+                    sleep 2
+                    lemp_nginx
+                    continue
+                fi
             fi
 
-            if nginx -t; then
-                systemctl restart nginx
+            if nginx_safe_reload restart; then
                 clear
                 printf "%s\n" "${GREEN}Rebuild Nginx successful.${NC}"
             else
-                clear
-                nginx -t
                 printf "%s\n" "${RED}${lang_nginx_config_error}${NC}"
             fi
         else

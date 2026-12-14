@@ -380,61 +380,61 @@ _create_php_config() {
 
 _create_vhost() {
     if [ -f "${CUSTOM_DIR}/${SOURCE}.conf" ]; then
-        cp "${CUSTOM_DIR}"/"${SOURCE}".conf "${VHOST_DIR}"/"${domain}".conf
+        cp "${CUSTOM_DIR}"/"${SOURCE}".conf "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
     elif [ -f "${TEMPLATE_DIR}/${SOURCE}.conf" ]; then
-        cp "${TEMPLATE_DIR}"/"${SOURCE}".conf "${VHOST_DIR}"/"${domain}".conf
+        cp "${TEMPLATE_DIR}"/"${SOURCE}".conf "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
     else
         if [ -f "${CUSTOM_DIR}/default.conf" ]; then
-            cp "${CUSTOM_DIR}"/default.conf "${VHOST_DIR}"/"${domain}".conf
+            cp "${CUSTOM_DIR}"/default.conf "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
         else
-            cp "${TEMPLATE_DIR}"/default.conf "${VHOST_DIR}"/"${domain}".conf
+            cp "${TEMPLATE_DIR}"/default.conf "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
         fi
     fi
 
     if [ "${SOURCE}" == "wordpress" ]; then
-        sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}"/"${domain}".conf
+        sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
+        sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
     fi
 
     if [ "${SOURCE}" == "nodejs" ]; then
-        sed -i "s/PROXY_PORT/${proxy_port}/g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s/PROXY_PORT/${proxy_port}/g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
     fi
 
-    sed -i '/HTPASSWD/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i "s|WEBSITE_USER|${user}|g" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "s|WEBSITE_DOMAIN|${domain}|g" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "s|WEBSITE_SOURCE|${SOURCE}|g" "${VHOST_DIR}"/"${domain}".conf
+    sed -i '/HTPASSWD/d' "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
+    sed -i "s|WEBSITE_USER|${user}|g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
+    sed -i "s|WEBSITE_DOMAIN|${domain}|g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
+    sed -i "s|WEBSITE_SOURCE|${SOURCE}|g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
 
     if [ ! -d "${NGINX_CONF_DIR}/php/${domain}" ]; then
-        mkdir -p "${NGINX_CONF_DIR}"/php/"${domain}"
+        mkdir -p "${NGINX_CONF_DIR}"/php/"${domain}" || { nginx_bak_rollback; return 1; }
     fi
 
-    rm -rf "${NGINX_CONF_DIR}"/php/"${domain}"/php_no_cache.conf
-    rm -rf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache.conf
-    rm -rf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf
+    rm -rf "${NGINX_CONF_DIR}"/php/"${domain:?}"/php_no_cache.conf
+    rm -rf "${NGINX_CONF_DIR}"/php/"${domain:?}"/php_cache.conf
+    rm -rf "${NGINX_CONF_DIR}"/php/"${domain:?}"/php_cache_woo.conf
 
     if [ -f "${CUSTOM_DIR}/php_no_cache.conf" ]; then
-        cp "${CUSTOM_DIR}"/php_no_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_no_cache.conf
+        cp "${CUSTOM_DIR}"/php_no_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_no_cache.conf || { nginx_bak_rollback; return 1; }
     else
-        cp "${TEMPLATE_DIR}"/php_no_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_no_cache.conf
+        cp "${TEMPLATE_DIR}"/php_no_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_no_cache.conf || { nginx_bak_rollback; return 1; }
     fi
 
     if [ -f "${CUSTOM_DIR}/php_cache.conf" ]; then
-        cp "${CUSTOM_DIR}"/php_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache.conf
+        cp "${CUSTOM_DIR}"/php_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache.conf || { nginx_bak_rollback; return 1; }
     else
-        cp "${TEMPLATE_DIR}"/php_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache.conf
+        cp "${TEMPLATE_DIR}"/php_cache.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache.conf || { nginx_bak_rollback; return 1; }
     fi
 
     if [ -f "${CUSTOM_DIR}/php_cache_woo.conf" ]; then
-        cp "${CUSTOM_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf
+        cp "${CUSTOM_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf || { nginx_bak_rollback; return 1; }
     else
-        cp "${TEMPLATE_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf
+        cp "${TEMPLATE_DIR}"/php_cache_woo.conf "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf || { nginx_bak_rollback; return 1; }
     fi
 
-    sed -i "s/WEBSITE_USER/${user}/g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_no_cache.conf
-    sed -i "s/WEBSITE_USER/${user}/g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache.conf
-    sed -i "s/WEBSITE_USER/${user}/g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf
-    sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}"/"${domain}".conf
+    sed -i "s/WEBSITE_USER/${user}/g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_no_cache.conf || { nginx_bak_rollback; return 1; }
+    sed -i "s/WEBSITE_USER/${user}/g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache.conf || { nginx_bak_rollback; return 1; }
+    sed -i "s/WEBSITE_USER/${user}/g" "${NGINX_CONF_DIR}"/php/"${domain}"/php_cache_woo.conf || { nginx_bak_rollback; return 1; }
+    sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}"/"${domain}".conf || { nginx_bak_rollback; return 1; }
 }
 
 _save_user_config() {
@@ -557,14 +557,23 @@ _run() {
             _laravel_auto_install
             _wp_auto_install "$@"
 
-            _create_vhost
+            nginx_bak_begin || return 1
+            if ! nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${NGINX_CONF_DIR}/php/${domain}"; then
+                nginx_bak_rollback
+                printf "%s\n" "${RED}Khong the tao phien sao luu Nginx.${NC}"
+                return 1
+            fi
+
+            if ! _create_vhost; then
+                printf "%s\n" "${RED}Tao cau hinh vHost Nginx that bai.${NC}"
+                return 1
+            fi
             _added_error_ssl_page
 
             _set_owner
             _save_user_config
 
-            if nginx -t; then
-                _restart_service
+            if nginx_safe_reload stack; then
                 # Che do Cloudflare Tunnel: tu dong tao DNS tro domain vao tunnel
                 if grep -q "^network_mode=tunnel" "${FILE_INFO}" 2>/dev/null; then
                     bash /var/hostvn/menu/tunnel/cf_tunnel.sh add-dns "${domain}" >/dev/null 2>&1
@@ -572,10 +581,9 @@ _run() {
                 clear
                 _show_info
             else
-                clear
-                nginx -t
                 printf "%s\n" "${RED}Loi cau hinh vHost Nginx. Vui long kiem tra lai.${NC}"
                 printf "%s\n" "${RED}Ban co the su dung menu Rewrite Config (1 - 5) neu khong the tu sua loi.${NC}"
+                return 1
             fi
         else
             clear

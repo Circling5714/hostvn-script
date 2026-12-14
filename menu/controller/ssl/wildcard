@@ -49,7 +49,7 @@ _issue_wildcard() {
 
 _install_cert() {
     if [ ! -d "${SSL_DIR}/${domain}" ]; then
-        mkdir -p "${SSL_DIR}/${domain}"
+        mkdir -p "${SSL_DIR}/${domain}" || return 1
     fi
     rm -f "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem"
 
@@ -60,14 +60,14 @@ _install_cert() {
 
 _edit_vhost() {
     vhost="${VHOST_DIR}/${domain}.conf"
-    sed -i '/https.conf/d' "${vhost}"
-    sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${vhost}"
-    sed -i '/return 404;/d' "${vhost}"
-    sed -i '/error_page 404/d' "${vhost}"
-    sed -i '/ssl_certificate/d' "${vhost}"
-    sed -i '/ssl_certificate_key/d' "${vhost}"
-    sed -i "/listen 443/a ssl_certificate ${SSL_DIR}/${domain}/cert.pem;" "${vhost}"
-    sed -i "/listen 443/a ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;" "${vhost}"
+    sed -i '/https.conf/d' "${vhost}" \
+        && sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${vhost}" \
+        && sed -i '/return 404;/d' "${vhost}" \
+        && sed -i '/error_page 404/d' "${vhost}" \
+        && sed -i '/ssl_certificate/d' "${vhost}" \
+        && sed -i '/ssl_certificate_key/d' "${vhost}" \
+        && sed -i "/listen 443/a ssl_certificate ${SSL_DIR}/${domain}/cert.pem;" "${vhost}" \
+        && sed -i "/listen 443/a ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;" "${vhost}"
 }
 
 _run() {
@@ -77,23 +77,37 @@ _run() {
         : # da co cert cu, se cai lai o duoi
     fi
 
-    _install_cert
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem" || {
+        nginx_bak_rollback
+        return 1
+    }
 
-    if [[ -f "${SSL_DIR}/${domain}/key.pem" && -f "${SSL_DIR}/${domain}/cert.pem" && -s "${SSL_DIR}/${domain}/cert.pem" ]]; then
-        _edit_vhost
+    if ! _install_cert; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Cap wildcard SSL that bai. Kiem tra lai CF API token va quyen DNS Edit cho zone.${NC}"
+        return 1
+    fi
+
+    if [[ -f "${SSL_DIR}/${domain}/key.pem" && -f "${SSL_DIR}/${domain}/cert.pem" && -s "${SSL_DIR}/${domain}/key.pem" && -s "${SSL_DIR}/${domain}/cert.pem" ]]; then
+        if ! _edit_vhost; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}Cau hinh Nginx bi loi. Vui long kiem tra lai vhost.${NC}"
+            return 1
+        fi
         sleep 1
-        if nginx -t 2>/dev/null; then
-            _restart_service
+        if nginx_safe_reload stack; then
             clear
             printf "%s\n" "${GREEN}Cap wildcard SSL cho *.${domain} thanh cong.${NC}"
             printf "%s\n" "${GREEN}Chung chi tu dong gia han qua acme.sh (dns_cf).${NC}"
         else
-            nginx -t
             printf "%s\n" "${RED}Cau hinh Nginx bi loi. Vui long kiem tra lai vhost.${NC}"
+            return 1
         fi
     else
-        clear
+        nginx_bak_rollback
         printf "%s\n" "${RED}Cap wildcard SSL that bai. Kiem tra lai CF API token va quyen DNS Edit cho zone.${NC}"
+        return 1
     fi
 }
 

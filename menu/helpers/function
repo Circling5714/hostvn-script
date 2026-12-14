@@ -10,8 +10,8 @@
 #  Please do not copy under any circumstance for commercial reason!  #
 ######################################################################
 
-source /var/hostvn/.hostvn.conf
-source /var/hostvn/menu/validate/rule
+[ -f /var/hostvn/.hostvn.conf ] && source /var/hostvn/.hostvn.conf
+[ -f /var/hostvn/menu/validate/rule ] && source /var/hostvn/menu/validate/rule
 
 _cd_dir(){
     cd "$1" || exit
@@ -289,12 +289,184 @@ _select_remote(){
 #    done
 }
 
-_restart_service(){
-    systemctl restart nginx
-    systemctl restart php"${php1_version}"-fpm
-    if [ "${php2_release}" == "yes" ]; then
-        systemctl restart php"${php2_version}"-fpm
+_NGINX_BAK_DIR=""
+_NGINX_BAK_MANIFEST=""
+_NGINX_BAK_SEQ=0
+
+_nginx_bak_valid_target(){
+    local target="$1"
+    local dot_re='(^|/)\.\.?(/|$)'
+    [ -n "${target}" ] || return 1
+    [[ "${target}" == *$'\t'* || "${target}" == *$'\n'* || "${target}" == *$'\r'* ]] && return 1
+    [[ "${target}" == *'*'* || "${target}" == *'?'* ]] && return 1
+    [[ "${target}" == /* ]] || return 1
+    while [[ "${target}" == *//* ]]; do
+        target="${target//\/\//\/}"
+    done
+    while [[ "${target}" == */ && "${target}" != "/" ]]; do
+        target="${target%/}"
+    done
+    case "${target}" in
+        ""|"/"|"/etc"|"/etc/nginx"|"/etc/nginx/conf.d"|"/etc/nginx/ssl"|"/etc/nginx/php"|"/etc/nginx/extra"|"/etc/nginx/alias"|"/etc/nginx/redirect"|"."|"..") return 1 ;;
+    esac
+    [[ "${target}" =~ ${dot_re} ]] && return 1
+    return 0
+}
+
+nginx_bak_begin(){
+    if [[ -n "${_NGINX_BAK_DIR}" && "${_NGINX_BAK_DIR}" == /tmp/hostvn_nginx_bak.* && -d "${_NGINX_BAK_DIR}" ]]; then
+        rm -rf "${_NGINX_BAK_DIR:?}"
     fi
+    _NGINX_BAK_DIR=$(mktemp -d /tmp/hostvn_nginx_bak.XXXXXX) || return 1
+    _NGINX_BAK_MANIFEST="${_NGINX_BAK_DIR}/manifest"
+    : > "${_NGINX_BAK_MANIFEST}" || return 1
+    _NGINX_BAK_SEQ=0
+}
+
+nginx_bak_track(){
+    if [ -z "${_NGINX_BAK_DIR}" ] || [ ! -d "${_NGINX_BAK_DIR}" ] || [ -z "${_NGINX_BAK_MANIFEST}" ] || [ ! -f "${_NGINX_BAK_MANIFEST}" ]; then
+        nginx_bak_begin || return 1
+    fi
+    local target bak_item
+    for target in "$@"; do
+        _nginx_bak_valid_target "${target}" || return 1
+        while [[ "${target}" == *//* ]]; do
+            target="${target//\/\//\/}"
+        done
+        while [[ "${target}" == */ && "${target}" != "/" ]]; do
+            target="${target%/}"
+        done
+        if TARGET="${target}" awk -F'\t' '$2 == ENVIRON["TARGET"] { found=1; exit } END { exit !found }' "${_NGINX_BAK_MANIFEST}"; then
+            continue
+        fi
+        if [ -e "${target}" ] || [ -L "${target}" ]; then
+            _NGINX_BAK_SEQ=$((_NGINX_BAK_SEQ + 1))
+            bak_item="${_NGINX_BAK_DIR}/item_${_NGINX_BAK_SEQ}"
+            cp -a "${target}" "${bak_item}" || return 1
+            printf 'E\t%s\t%s\n' "${target}" "${bak_item}" >> "${_NGINX_BAK_MANIFEST}" || return 1
+        else
+            printf 'A\t%s\t\n' "${target}" >> "${_NGINX_BAK_MANIFEST}" || return 1
+        fi
+    done
+    return 0
+}
+
+nginx_bak_commit(){
+    if [[ -n "${_NGINX_BAK_DIR}" && "${_NGINX_BAK_DIR}" == /tmp/hostvn_nginx_bak.* && -d "${_NGINX_BAK_DIR}" ]]; then
+        rm -rf "${_NGINX_BAK_DIR:?}"
+    fi
+    _NGINX_BAK_DIR=""
+    _NGINX_BAK_MANIFEST=""
+    _NGINX_BAK_SEQ=0
+}
+
+nginx_bak_rollback(){
+    if [ -z "${_NGINX_BAK_MANIFEST}" ] || [ ! -f "${_NGINX_BAK_MANIFEST}" ]; then
+        return 0
+    fi
+    local kind target bak_item rc=0
+    while IFS=$'\t' read -r kind target bak_item; do
+        [ "${kind}" = "A" ] || continue
+        _nginx_bak_valid_target "${target}" || { rc=1; continue; }
+        rm -rf "${target:?}" || rc=1
+    done < "${_NGINX_BAK_MANIFEST}"
+
+    while IFS=$'\t' read -r kind target bak_item; do
+        [ "${kind}" = "E" ] || continue
+        _nginx_bak_valid_target "${target}" || { rc=1; continue; }
+        if [ -e "${bak_item}" ] || [ -L "${bak_item}" ]; then
+            mkdir -p "$(dirname "${target}")" || { rc=1; continue; }
+            rm -rf "${target:?}" || { rc=1; continue; }
+            cp -a "${bak_item}" "${target}" || rc=1
+        else
+            rc=1
+        fi
+    done < "${_NGINX_BAK_MANIFEST}"
+
+    if [ "${rc}" -ne 0 ]; then
+        printf 'HOSTVN_NGINX_ROLLBACK_FAILED: Khoi phuc that bai. Ban sao luu van duoc giu tai: %s\n' "${_NGINX_BAK_DIR}"
+        # Giu nguyen thu muc sao luu tren dia: bo tham chieu de nginx_bak_begin sau do khong xoa mat
+        _NGINX_BAK_DIR=""
+        _NGINX_BAK_MANIFEST=""
+        _NGINX_BAK_SEQ=0
+        return 1
+    fi
+    nginx_bak_commit
+    return 0
+}
+
+_restart_php_fpm(){
+    local php_rc=0
+    if [ -n "${php1_version:-}" ]; then
+        systemctl restart "php${php1_version}-fpm" || php_rc=1
+    fi
+    if [ "${php2_release:-}" = "yes" ] && [ -n "${php2_version:-}" ]; then
+        systemctl restart "php${php2_version}-fpm" || php_rc=1
+    fi
+    return "${php_rc}"
+}
+
+nginx_safe_reload(){
+    local mode="${1:-reload}"
+    local nginx_out rc=0
+
+    nginx_out=$(nginx -t 2>&1)
+    rc=$?
+    if [ "${rc}" -ne 0 ]; then
+        printf '%s\n' "${nginx_out}"
+        if [ -n "${_NGINX_BAK_DIR}" ]; then
+            if nginx_bak_rollback; then
+                printf '%s\n' "HOSTVN_NGINX_ROLLBACK: Cau hinh Nginx loi (nginx -t). Da tu dong khoi phuc ban sao luu."
+            fi
+        else
+            printf '%s\n' "HOSTVN_NGINX_ERROR: Cau hinh Nginx loi (nginx -t). Khong reload/restart Nginx."
+        fi
+        # Che do stack: PHP-FPM van phai duoc restart du Nginx loi (opcache/php.ini)
+        [ "${mode}" = "stack" ] && _restart_php_fpm
+        return 1
+    fi
+
+    if [ "${mode}" = "restart" ]; then
+        systemctl restart nginx
+        rc=$?
+    else
+        if systemctl is-active --quiet nginx 2>/dev/null; then
+            systemctl reload nginx
+            rc=$?
+        else
+            systemctl start nginx
+            rc=$?
+        fi
+    fi
+
+    if [ "${rc}" -ne 0 ]; then
+        if [ -n "${_NGINX_BAK_DIR}" ]; then
+            if nginx_bak_rollback; then
+                printf '%s\n' "HOSTVN_NGINX_ROLLBACK: Reload/restart Nginx that bai. Da tu dong khoi phuc ban sao luu."
+                # Dam bao Nginx song lai voi cau hinh cu
+                if nginx -t >/dev/null 2>&1; then
+                    systemctl is-active --quiet nginx 2>/dev/null || systemctl start nginx
+                fi
+            fi
+        else
+            printf '%s\n' "HOSTVN_NGINX_ERROR: Reload/restart Nginx that bai."
+        fi
+        return 1
+    fi
+
+    if [ "${mode}" = "stack" ]; then
+        if ! _restart_php_fpm; then
+            nginx_bak_commit
+            return 1
+        fi
+    fi
+
+    nginx_bak_commit
+    return 0
+}
+
+_restart_service(){
+    nginx_safe_reload stack
 }
 
 # --------------------------------------------------------------------------- #
@@ -506,7 +678,9 @@ preserve_f2b_ignoreip() {
         [ -f "${f}" ] || continue
         while IFS= read -r line; do
             line=$(printf '%s' "${line}" | sed 's/#.*//' | cut -d'=' -f2- | tr ',' ' ')
-            for tok in ${line}; do
+            local -a toks=()
+            read -ra toks <<< "${line}"
+            for tok in "${toks[@]}"; do
                 case "${tok}" in
                     ""|127.0.0.1|127.0.0.1/8|::1) continue ;;
                     *) found+=("${tok}") ;;

@@ -48,7 +48,7 @@ _select_action() {
 # Dam bao neo reuseport ton tai o server block mac dinh (chi them 1 lan)
 _ensure_quic_anchor() {
     if ! grep -q "quic reuseport" "${WEB_APPS_CONF}"; then
-        sed -i "/listen 443 ssl.*default_server/a\\    listen 443 quic reuseport;\n    listen [::]:443 quic reuseport;\n    http3 on;" "${WEB_APPS_CONF}"
+        sed -i "/listen 443 ssl.*default_server/a\\    listen 443 quic reuseport;\n    listen [::]:443 quic reuseport;\n    http3 on;" "${WEB_APPS_CONF}" || return 1
     fi
 }
 
@@ -80,21 +80,26 @@ _enable_http3() {
         return
     fi
 
-    _ensure_quic_anchor
+    nginx_bak_begin || return 1
+    if ! nginx_bak_track "${WEB_APPS_CONF}" "${vhost}"; then
+        nginx_bak_rollback
+        notify="${RED}Khong the sao luu cau hinh Nginx.${NC}"
+        return 1
+    fi
 
-    # Them quic listener (khong reuseport) va header Alt-Svc vao block 443 ssl
-    sed -i "/listen 443 ssl/a\\    listen 443 quic;\n    listen [::]:443 quic;\n    add_header Alt-Svc 'h3=\":443\"; ma=86400' always;" "${vhost}"
+    if ! _ensure_quic_anchor || ! sed -i "/listen 443 ssl/a\\    listen 443 quic;\n    listen [::]:443 quic;\n    add_header Alt-Svc 'h3=\":443\"; ma=86400' always;" "${vhost}"; then
+        nginx_bak_rollback
+        notify="${RED}Cap nhat cau hinh HTTP/3 that bai.${NC}"
+        return 1
+    fi
 
     _open_udp_443
 
-    if nginx -t 2>/dev/null; then
-        _restart_service
+    if nginx_safe_reload stack; then
         notify="${GREEN}Da bat HTTP/3 cho ${domain}. Mo port UDP 443 tren firewall dam may chu (Cloud) neu can.${NC}"
     else
-        # Rollback neu cau hinh loi
-        sed -i "/listen 443 quic;/d;/listen \[::\]:443 quic;/d;/add_header Alt-Svc 'h3=\":443\"/d" "${vhost}"
-        nginx -t
         notify="${RED}Cau hinh Nginx bi loi, da hoan tac HTTP/3 cho ${domain}.${NC}"
+        return 1
     fi
 }
 
@@ -111,14 +116,24 @@ _disable_http3() {
         return
     fi
 
-    sed -i "/listen 443 quic;/d;/listen \[::\]:443 quic;/d;/add_header Alt-Svc 'h3=\":443\"/d" "${vhost}"
+    nginx_bak_begin || return 1
+    if ! nginx_bak_track "${WEB_APPS_CONF}" "${vhost}"; then
+        nginx_bak_rollback
+        notify="${RED}Khong the sao luu cau hinh Nginx.${NC}"
+        return 1
+    fi
 
-    if nginx -t 2>/dev/null; then
-        _restart_service
+    if ! sed -i "/listen 443 quic;/d;/listen \[::\]:443 quic;/d;/add_header Alt-Svc 'h3=\":443\"/d" "${vhost}"; then
+        nginx_bak_rollback
+        notify="${RED}Cap nhat cau hinh HTTP/3 that bai.${NC}"
+        return 1
+    fi
+
+    if nginx_safe_reload stack; then
         notify="${GREEN}Da tat HTTP/3 cho ${domain}.${NC}"
     else
-        nginx -t
         notify="${RED}Cau hinh Nginx bi loi sau khi tat HTTP/3 cho ${domain}.${NC}"
+        return 1
     fi
 }
 
@@ -146,8 +161,9 @@ else
         clear
         printf "%s\n" "${ALERT:-${RED}Ban da huy thao tac.${NC}}"
     else
-        _run
-        clear
+        if _run; then
+            clear
+        fi
         printf "%s\n" "${notify}"
     fi
 fi

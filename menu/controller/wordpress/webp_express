@@ -99,9 +99,10 @@ _select_site_disable_webp() {
 }
 
 _enable_webp(){
-    sed -i '/webp_express/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 80/a include /etc/nginx/wordpress/webp_express.conf;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a include /etc/nginx/wordpress/webp_express.conf;" "${VHOST_DIR}"/"${domain}".conf
+    sed -i '/webp_express/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "/listen 80/a include /etc/nginx/wordpress/webp_express.conf;" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "/listen 443/a include /etc/nginx/wordpress/webp_express.conf;" "${VHOST_DIR}/${domain}.conf" \
+        || return 1
     notify="${GREEN}Bat cau hinh Webp Express thanh cong.${NC}"
     user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
 
@@ -143,26 +144,43 @@ _enable_webp(){
 }
 
 _disable_webp(){
-    sed -i '/webp_express/d' "${VHOST_DIR}"/"${domain}".conf
+    sed -i '/webp_express/d' "${VHOST_DIR}/${domain}.conf" || return 1
     notify="${GREEN}Tat cau hinh Webp Express thanh cong.${NC}"
 
     if [ -d "/home/${user}/${domain}/public_html/wp-content/plugins/webp-express" ]; then
-        wp plugin deactivate webp-express --allow-root
+        # Ket qua cua wp-cli khong duoc quyet dinh thanh cong/that bai cua viec sua vhost
+        wp plugin deactivate webp-express --path="/home/${user}/${domain}/public_html" --allow-root || true
     fi
+    return 0
 }
 
 _run(){
     user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
 
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" || {
+        nginx_bak_rollback
+        return 1
+    }
+
     if [ "${action}" == "enable" ]; then
-        _enable_webp
+        if ! _enable_webp; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+            printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
+        fi
     fi
     if [ "${action}" == "disable" ]; then
-        _disable_webp
+        if ! _disable_webp; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+            printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
+        fi
     fi
 
-    if nginx -t; then
-        _restart_service
+    if nginx_safe_reload stack; then
         clear
         printf "%s\n" "${notify}"
         if [ -n "${notify_inst_webp}" ]; then
@@ -172,9 +190,9 @@ _run(){
             printf "%s\n" "${notify_inst_webp2}"
         fi
     else
-        nginx -t
         printf "%s\n" "${RED}${lang_error_vhost}${NC}"
         printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
     fi
 }
 

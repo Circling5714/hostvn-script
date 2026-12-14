@@ -18,7 +18,7 @@
 #
 #   hostvn-bot restart | start | stop | status | log
 
-source /var/hostvn/menu/helpers/environment 2>/dev/null
+[ -f /var/hostvn/menu/helpers/environment ] && source /var/hostvn/menu/helpers/environment 2>/dev/null || true
 
 SERVICE_NAME="hostvn-telegram-bot"
 BOT_DIR="/var/hostvn/menu/telegram_bot"
@@ -73,7 +73,7 @@ case "${1:-status}" in
         fi
         # Kiem cu phap TRUOC khi khoi dong lai — tranh tinh trang tat bot cu
         # roi bot moi khong len duoc vi ma nguon loi.
-        if [ -x "${BOT_DIR}/venv/bin/python" ]; then
+        if [ -x "${BOT_DIR}/venv/bin/python" ] && compgen -G "${BOT_DIR}/*.py" >/dev/null; then
             if ! "${BOT_DIR}/venv/bin/python" -m py_compile "${BOT_DIR}"/*.py 2>/dev/null; then
                 printf "${RED}%s${NC}\n" "Ma nguon bot co loi cu phap — khong khoi dong lai."
                 "${BOT_DIR}/venv/bin/python" -m py_compile "${BOT_DIR}"/*.py

@@ -69,7 +69,7 @@ _svc() {
             [ "${state}" = "active" ] || return 3
             ;;
         enable|disable|daemon-reload) systemctl "${action}" "${svc}" >/dev/null 2>&1 ;;
-        *) systemctl "${action}" "${svc}" >/dev/null 2>&1 ;;
+        *) systemctl "${action}" "${svc}" >/dev/null ;;
     esac
 }
 _svc_active() { [ "$(systemctl is-active "$(_svc_unit "$1")" 2>/dev/null)" = "active" ]; }
@@ -81,6 +81,21 @@ def _env_prefix() -> str:
     if Path(C.ENVIRONMENT).exists():
         return f"source {C.ENVIRONMENT} 2>/dev/null; "
     return _SVC_SHIM + "\n"
+
+
+def _sh_rc(script: str, timeout: int = 40, source_env: bool = False) -> tuple[int, str]:
+    """Chay 'bash -c script', tra (returncode, combined_output)."""
+    prefix = _env_prefix() if source_env else ""
+    try:
+        p = subprocess.run(
+            ["bash", "-c", prefix + script],
+            capture_output=True, text=True, timeout=timeout, env=_env(),
+        )
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, "⏱️ Quá thời gian thực thi."
+    except Exception as e:  # noqa: BLE001
+        return 1, f"Lỗi: {e}"
 
 
 def sh(script: str, timeout: int = 40, source_env: bool = False, merge: bool = False) -> str:
@@ -106,14 +121,20 @@ def genpw(n: int = 16) -> str:
 # --------------------------------------------------------------------------- #
 # Dich vu (_svc)
 # --------------------------------------------------------------------------- #
-def svc(action: str, service: str, timeout: int = 40) -> str:
-    result = sh(f"_svc {shlex.quote(action)} {shlex.quote(service)}", timeout, source_env=True, merge=True)
+def svc(action: str, service: str, timeout: int = 40) -> tuple[int, str]:
+    if service == "nginx" and action in ("start", "reload", "restart"):
+        rc, out = _sh_rc("nginx -t", min(timeout, 30))
+        if rc != 0:
+            return rc, out or "nginx -t failed"
+    rc, out = _sh_rc(f"_svc {shlex.quote(action)} {shlex.quote(service)}", timeout, source_env=True)
+    if rc != 0 and not out:
+        out = f"{action} {service} thất bại (exit {rc})."
     # Xoa cache trang thai dich vu sau moi thao tac (start/stop/restart/reload)
     # de man hinh tiep theo hien trang thai moi nhat
     for k in list(_cache):
         if k.startswith("svc:"):
             del _cache[k]
-    return result
+    return rc, out
 
 
 def svc_status(service: str) -> str:
@@ -377,27 +398,49 @@ def create_domain(typ: str, domain: str) -> tuple[bool, dict, str]:
 
 def delete_domain(domain: str) -> bool:
     d = domain.strip().lower()
+    if not d or "/" in d or ".." in d or "*" in d or "?" in d:
+        return False
     if not (Path(C.VHOST_DIR) / f"{d}.conf").exists():
         return False
     info = read_user_conf(d)
     user = _domain_user(d)
     dbn, dbu = info.get("db_name", ""), info.get("db_user", "")
     qd = shlex.quote(d)
-    # An toan: chi userdel/rm /home khi user KHONG rong.
-    script = (
-        f"rm -f /etc/nginx/conf.d/{qd}.conf;"
-        f"rm -rf /etc/nginx/php/{qd};"
-        f"find /etc/php -name {qd}.conf -delete 2>/dev/null;"
+
+    # Go Nginx config va kiem tra/reload Nginx TRUOC khi xoa du lieu website/DB.
+    nginx_script = (
+        "source /var/hostvn/menu/helpers/function || exit 1; "
+        "nginx_bak_begin || exit 1; "
+        f"nginx_bak_track /etc/nginx/conf.d/{qd}.conf /etc/nginx/php/{qd} || exit 1; "
+        f"(rm -f /etc/nginx/conf.d/{qd}.conf && rm -rf /etc/nginx/php/{qd}) || "
+        "{ nginx_bak_rollback; exit 1; }; "
+        "nginx_safe_reload reload"
+    )
+    rc, _ = _sh_rc(nginx_script, 60)
+    if rc != 0:
+        return False
+
+    cleanup_script = (
+        f"find /etc/php -name {qd}.conf -delete 2>/dev/null; "
         f"rm -f {shlex.quote(str(Path(C.USERS_DIR) / ('.' + d + '.conf')))};"
     )
-    if user:
+    # An toan: chi userdel/rm /home khi user KHONG rong va hop le.
+    if user and "/" not in user and ".." not in user and user not in (".", "..", "root"):
         qu = shlex.quote(user)
-        script += f"userdel -f -r {qu} 2>/dev/null; rm -rf /home/{qu};"
-    script += "nginx -t >/dev/null 2>&1 && _svc reload nginx >/dev/null 2>&1"
-    sh(script, 60, source_env=True, merge=True)
+        cleanup_script += f"userdel -f -r {qu} 2>/dev/null; rm -rf /home/{qu};"
+    _sh_rc(cleanup_script, 60)
+
+    pv1 = conf_val("php1_version") or php_version()
+    if pv1:
+        svc("restart", f"php{pv1}-fpm")
+    if conf_val("php2_release") == "yes":
+        pv2 = conf_val("php2_version")
+        if pv2 and pv2 != pv1:
+            svc("restart", f"php{pv2}-fpm")
+
     if dbn:
         _mysql_file(f"DROP DATABASE IF EXISTS `{dbn}`;DROP USER IF EXISTS '{dbu}'@'localhost';FLUSH PRIVILEGES;")
-    # Che do tunnel: phai xoa CNAME nua. Ham nay chay lenh shell thô chu khong goi
+    # Che do tunnel: phai xoa CNAME nua. Ham nay chay lenh shell tho chu khong goi
     # controller delete_domain, nen khong tu dong huong buoc xoa DNS cua no ->
     # khong lam o day thi ban ghi mo coi van tro vao tunnel.
     if is_tunnel_mode():
@@ -476,9 +519,14 @@ def admin_links() -> str:
             f"Nginx st  : http://{ip}:{port}/status")
 
 
-def clear_fastcgi() -> str:
-    sh("rm -rf /var/cache/nginx/* 2>/dev/null; _svc reload nginx 2>/dev/null; echo ok", 20, source_env=True)
-    return "Đã xoá FastCGI cache + reload nginx."
+def clear_fastcgi() -> tuple[bool, str]:
+    rc, out = _sh_rc("rm -rf /var/cache/nginx/*", 20)
+    if rc != 0:
+        return False, f"Không xoá được FastCGI cache: {out or f'exit {rc}'}"
+    rc, svc_out = svc("reload", "nginx")
+    if rc != 0:
+        return False, f"Đã xoá cache nhưng reload nginx thất bại:\n{svc_out}"
+    return True, "Đã xoá FastCGI cache + reload nginx."
 
 
 def clear_opcache() -> str:
@@ -487,11 +535,16 @@ def clear_opcache() -> str:
     return "Đã clear OPcache (restart php-fpm)."
 
 
-def restart_stack() -> str:
+def restart_stack() -> tuple[bool, str]:
     pv = php_version()
+    failed = []
     for s in ("mariadb", f"php{pv}-fpm", "nginx"):
-        svc("restart", s)
-    return "Đã restart MariaDB → PHP-FPM → Nginx."
+        rc, out = svc("restart", s)
+        if rc != 0:
+            failed.append(f"{s}: {out or f'exit {rc}'}")
+    if failed:
+        return False, "Một số dịch vụ restart thất bại:\n" + "\n".join(failed)
+    return True, "Đã restart MariaDB → PHP-FPM → Nginx."
 
 
 def reboot() -> None:
@@ -529,6 +582,46 @@ def _has_quic(domain: str) -> bool:
     return "quic" in conf.read_text(errors="replace").lower() if conf.exists() else False
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+_NGINX_FAIL_MARKERS = (
+    "HOSTVN_NGINX_ROLLBACK_FAILED",
+    "HOSTVN_NGINX_ROLLBACK",
+    "HOSTVN_NGINX_ERROR",
+    "nginx: [emerg]",
+)
+
+
+def _nginx_ctl_error(out: str) -> str:
+    """Tra ve ly do loi neu output controller chua marker rollback/loi Nginx."""
+    if not out:
+        return ""
+    for marker in _NGINX_FAIL_MARKERS:
+        if marker in out:
+            for line in out.splitlines():
+                if marker in line:
+                    return _ANSI_RE.sub("", line).strip()[:220]
+            return marker
+    return ""
+
+
+def _ctl_failed(out: str, *extra_markers: str) -> str:
+    """Kiem tra loi Nginx hoac thong bao tu choi/that bai trong output controller."""
+    err = _nginx_ctl_error(out)
+    if err:
+        return err
+    clean = _ANSI_RE.sub("", out or "")
+    low = clean.lower()
+    markers = (
+        "khong the", "khong duoc", "khong chinh xac", "khong ton tai",
+        "da xay ra loi", "huy bo thao tac", "huy thao tac",
+        "warning", "that bai",
+    ) + extra_markers
+    if any(m in low for m in markers):
+        return _ctl_reason(clean, "Thao tác không thành công.")
+    return ""
+
+
 def _ctl_reason(out: str, fallback: str) -> str:
     """Lay dong thong bao co nghia cuoi cung tu output controller."""
     skip = ("Nhap vao lua chon", "1)", "2)", "3)", "Danh sach")
@@ -549,8 +642,13 @@ def dom_http3(domain: str, enable: bool) -> tuple[bool, str]:
         return True, (f"HTTP/3 vốn đã <b>{'bật' if enable else 'tắt'}</b> sẵn cho {domain} "
                       f"— không có gì thay đổi.")
     out = run_ctl(f"{1 if enable else 2}\n{idx}", f"{CTL}/http3", 120)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     if _has_quic(domain) == enable:
-        svc("reload", "nginx")
+        rc, svc_out = svc("reload", "nginx")
+        if rc != 0:
+            return False, f"nginx reload lỗi: {svc_out[:180]}"
         return True, f"Đã {'bật' if enable else 'tắt'} HTTP/3 cho {domain}."
     reason = _ctl_reason(out, "Không đổi được HTTP/3.")
     if "ssl" in reason.lower():
@@ -577,11 +675,13 @@ def dom_rewrite_config(domain: str, source_idx: int) -> tuple[bool, str]:
     if err:
         return False, err
     out = run_ctl(f"{idx}\n{source_idx}", f"{CTL}/rewrite_config", 180)
-    ok = sh("nginx -t 2>&1 | tail -1", 30)
-    if "successful" in ok:
-        svc("reload", "nginx")
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
+    rc, svc_out = svc("reload", "nginx")
+    if rc == 0:
         return True, f"Đã tạo lại vHost cho {domain}. nginx: OK."
-    return False, f"nginx test lỗi: {ok[:180]}"
+    return False, f"nginx test lỗi: {svc_out[:180]}"
 
 
 def dom_change_php(domain: str, choice: int) -> tuple[bool, str]:
@@ -589,6 +689,9 @@ def dom_change_php(domain: str, choice: int) -> tuple[bool, str]:
     if err:
         return False, err
     out = run_ctl(f"{idx}\n{choice}", f"{CTL}/change_php_version", 180)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     return True, (out.strip().splitlines() or ["Đã gửi yêu cầu đổi phiên bản PHP."])[-1][:200]
 
 
@@ -603,10 +706,13 @@ def dom_rename(domain: str, new_domain: str) -> tuple[bool, str]:
         return False, "Tên miền mới không hợp lệ."
     if (Path(C.VHOST_DIR) / f"{nd}.conf").exists():
         return False, f"Domain {nd} đã tồn tại."
-    run_ctl(f"{idx}\n{nd}", f"{CTL}/change_domain", 180)
+    out = run_ctl(f"{idx}\n{nd}", f"{CTL}/change_domain", 180)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     if (Path(C.VHOST_DIR) / f"{nd}.conf").exists():
         return True, f"Đã đổi {domain} → {nd}."
-    return False, "Đổi tên miền không thành công."
+    return False, _ctl_reason(out, "Đổi tên miền không thành công.")
 
 
 def dom_alias_add(domain: str, alias: str, source_idx: int = 20) -> tuple[bool, str]:
@@ -619,10 +725,15 @@ def dom_alias_add(domain: str, alias: str, source_idx: int = 20) -> tuple[bool, 
     if not DOMAIN_RE.match(al):
         return False, "Domain alias không hợp lệ."
     out = run_ctl(f"1\n{idx}\n{al}\n{source_idx}", f"{CTL}/alias_domain", 180)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     conf = Path(C.VHOST_DIR) / f"{domain}.conf"
     txt = conf.read_text(errors="replace") if conf.exists() else ""
     if al in txt or (Path("/etc/nginx/alias") / f"{al}.conf").exists():
-        svc("reload", "nginx")
+        rc, svc_out = svc("reload", "nginx")
+        if rc != 0:
+            return False, f"nginx reload lỗi: {svc_out[:180]}"
         return True, f"Đã thêm alias {al} → {domain}."
     return False, _ctl_reason(out, "Không thêm được alias.")
 
@@ -637,8 +748,13 @@ def dom_redirect_add(domain: str, target: str) -> tuple[bool, str]:
     if not DOMAIN_RE.match(rd):
         return False, "Domain redirect không hợp lệ."
     out = run_ctl(f"1\n{idx}\n{rd}", f"{CTL}/redirect_domain", 180)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     if (Path("/etc/nginx/redirect") / f"{rd}.conf").exists():
-        svc("reload", "nginx")
+        rc, svc_out = svc("reload", "nginx")
+        if rc != 0:
+            return False, f"nginx reload lỗi: {svc_out[:180]}"
         return True, f"Đã thêm redirect {rd} → {domain}."
     return False, _ctl_reason(out, "Không thêm được redirect.")
 
@@ -652,12 +768,14 @@ def dom_protect_dir(domain: str, path: str, user: str, password: str) -> tuple[b
         p = "/" + p
     if not user or len(password) < 6:
         return False, "Cần user và mật khẩu tối thiểu 6 ký tự."
-    run_ctl(f"{idx}\n1\n{p}\n{user}\n{password}", f"{CTL}/protect_dir", 180)
-    ok = sh("nginx -t 2>&1 | tail -1", 30)
-    if "successful" in ok:
-        svc("reload", "nginx")
+    out = run_ctl(f"{idx}\n1\n{p}\n{user}\n{password}", f"{CTL}/protect_dir", 180)
+    err_msg = _ctl_failed(out, "de bao ve wp-admin", "su dung menu 7 - 8")
+    if err_msg:
+        return False, err_msg
+    rc, svc_out = svc("reload", "nginx")
+    if rc == 0:
         return True, f"Đã bảo vệ thư mục {p} của {domain} (user: {user})."
-    return False, f"nginx test lỗi: {ok[:180]}"
+    return False, f"nginx test lỗi: {svc_out[:180]}"
 
 
 # --------------------------------------------------------------------------- #
@@ -777,6 +895,9 @@ def ssl_cf_api_set(token: str, email: str) -> tuple[bool, str]:
 
 def ssl_renew_all() -> tuple[bool, str]:
     out = run_ctl("1", f"{SSLCTL}/renew_all_ssl", 600)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     return True, _ctl_reason(out, "Đã chạy gia hạn toàn bộ SSL.")
 
 
@@ -785,8 +906,13 @@ def ssl_remove(domain: str, source_idx: int = 20) -> tuple[bool, str]:
     if err:
         return False, err
     out = run_ctl(f"{idx}\n{source_idx}", f"{SSLCTL}/remove_le", 180)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     if not ssl_has_cert(domain):
-        svc("reload", "nginx")
+        rc, svc_out = svc("reload", "nginx")
+        if rc != 0:
+            return False, f"nginx reload lỗi: {svc_out[:180]}"
         return True, f"Đã gỡ SSL Let's Encrypt của {domain}."
     return False, _ctl_reason(out, "Không gỡ được SSL.")
 
@@ -797,8 +923,13 @@ def ssl_create(domain: str) -> tuple[bool, str]:
     if err:
         return False, err
     out = run_ctl(f"1\n{idx}\ny\n1", f"{SSLCTL}/create_le_ssl", 400)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     if ssl_has_cert(domain):
-        svc("reload", "nginx")
+        rc, svc_out = svc("reload", "nginx")
+        if rc != 0:
+            return False, f"nginx reload lỗi: {svc_out[:180]}"
         return True, f"Đã cấp SSL cho {domain}."
     return False, _ctl_reason(out, "Không cấp được SSL.")
 
@@ -810,8 +941,13 @@ def ssl_wildcard(domain: str) -> tuple[bool, str]:
     if err:
         return False, err
     out = run_ctl(f"{idx}\n1", f"{SSLCTL}/wildcard", 600)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     if ssl_has_cert(domain):
-        svc("reload", "nginx")
+        rc, svc_out = svc("reload", "nginx")
+        if rc != 0:
+            return False, f"nginx reload lỗi: {svc_out[:180]}"
         return True, f"Đã cấp wildcard SSL cho *.{domain}."
     return False, _ctl_reason(out, "Không cấp được wildcard SSL.")
 
@@ -844,8 +980,13 @@ def cache_fastcgi_set(domain: str, enable: bool) -> tuple[bool, str]:
                        else f"{domain} chưa bật FastCGI cache.")
     idx = lst.index(domain) + 1
     out = run_ctl(f"{1 if enable else 2}\n{idx}", f"{CACHECTL}/nginx_cache", 180)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
     if fastcgi_enabled(domain) == enable:
-        svc("reload", "nginx")
+        rc, svc_out = svc("reload", "nginx")
+        if rc != 0:
+            return False, f"nginx reload lỗi: {svc_out[:180]}"
         return True, f"Đã {'bật' if enable else 'tắt'} FastCGI cache cho {domain}."
     return False, _ctl_reason(out, "Không đổi được FastCGI cache.")
 
@@ -865,10 +1006,13 @@ def cache_status() -> str:
             f"FastCGI tắt : {', '.join(off) or '(không có)'}")
 
 
-def cache_clear_all() -> str:
+def cache_clear_all() -> tuple[bool, str]:
     """Chay controller clear_cache: restart redis/memcached + xoa cache tung website."""
     out = run_ctl("", f"{CACHECTL}/clear_cache", 300)
-    return _ctl_reason(out, "Đã xoá cache toàn hệ thống.")
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
+    return True, _ctl_reason(out, "Đã xoá cache toàn hệ thống.")
 
 
 def pkg_service(name: str, install: bool) -> tuple[bool, str]:
@@ -1032,9 +1176,13 @@ def wp_info(domain: str) -> str:
             f"Plugin bật: {plug}  ·  cần update: {pupd}")
 
 
-def wp_run(ctl: str, seq: str, timeout: int = 300) -> str:
+def wp_run(ctl: str, seq: str, timeout: int = 300) -> tuple[bool, str]:
     """Chay 1 controller wordpress voi chuoi tra loi canned."""
-    return _ctl_reason(run_ctl(seq, f"{WPCTL}/{ctl}", timeout), "Đã chạy xong.")
+    out = run_ctl(seq, f"{WPCTL}/{ctl}", timeout)
+    err_msg = _nginx_ctl_error(out)
+    if err_msg:
+        return False, err_msg
+    return True, _ctl_reason(out, "Đã chạy xong.")
 
 
 def acc_admin_info() -> str:

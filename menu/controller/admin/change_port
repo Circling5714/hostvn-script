@@ -53,7 +53,25 @@ _change_port() {
     echo ""
     sleep 1
 
-    sed -i "s|${current_port}|${new_port}|g" "${NGINX_CONF_DIR}"/web_apps.conf
+    nginx_bak_begin || return 1
+    if ! nginx_bak_track "${NGINX_CONF_DIR}/web_apps.conf"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+        return 1
+    fi
+
+    if ! sed -i "s|${current_port}|${new_port}|g" "${NGINX_CONF_DIR}"/web_apps.conf; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Cap nhat cau hinh Nginx that bai.${NC}"
+        return 1
+    fi
+
+    if ! nginx_safe_reload reload; then
+        printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+        printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
+    fi
+
     sed -i '/admin_port=/d' "${FILE_INFO}"
     echo "admin_port=${new_port}" >> "${FILE_INFO}"
     ufw allow "${new_port}"/tcp
@@ -76,16 +94,8 @@ _change_port() {
 
     systemctl restart fail2ban
 
-    if nginx -t; then
-        systemctl reload nginx
-        clear
-        printf "%s\n" "${GREEN}${lang_change_port_success} New port:${NC} ${RED}${new_port}${NC}"
-    else
-        clear
-        nginx -t
-        printf "%s\n" "${RED}${lang_error_vhost}${NC}"
-        printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
-    fi
+    clear
+    printf "%s\n" "${GREEN}${lang_change_port_success} New port:${NC} ${RED}${new_port}${NC}"
 }
 
 _run() {

@@ -29,19 +29,25 @@ _clear_cache() {
             domain=${entry_domain/.}
             domain=${domain//.conf}
             user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-            if [ -d "/home/${user}/${domain}/ngx_pagespeed" ]; then
-                rm -rf /home/"${user}"/"${domain}"/ngx_pagespeed/*
-            fi
+            if [ -n "${user}" ] && [ -n "${domain}" ]; then
+                if [ -d "/home/${user}/${domain}/ngx_pagespeed" ]; then
+                    rm -rf /home/"${user:?}"/"${domain:?}"/ngx_pagespeed/*
+                fi
 
-            if [ -d "/home/${user}/${domain}/cache" ]; then
-                rm -rf /home/"${user}"/"${domain}"/cache/*
+                if [ -d "/home/${user}/${domain}/cache" ]; then
+                    rm -rf /home/"${user:?}"/"${domain:?}"/cache/*
+                fi
             fi
         done
     fi
 
-    _restart_service
-    clear
-    printf "%s\n" "${GREEN}Xoa cache thanh cong.${NC}"
+    if _restart_service; then
+        clear
+        printf "%s\n" "${GREEN}Xoa cache thanh cong.${NC}"
+    else
+        printf "%s\n" "${RED}Khoi dong lai Nginx/PHP-FPM that bai.${NC}"
+        return 1
+    fi
 }
 
 _clear_cache

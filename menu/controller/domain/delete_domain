@@ -82,49 +82,38 @@ _destroy_db() {
 }
 
 _destroy_other() {
-    if [ -d "${NGINX_CONF_DIR}/php/${domain}" ]; then
-        rm -rf "${NGINX_CONF_DIR}"/php/"${domain}"
-    fi
     if [ -f "/var/hostvn/wpcron/${domain}" ]; then
-        rm -rf /var/hostvn/wpcron/"${domain}"
+        rm -rf /var/hostvn/wpcron/"${domain:?}"
     fi
     if [ -f "/var/hostvn/ggdrive/${domain}" ]; then
-        rm -rf /var/hostvn/ggdrive/"${domain}"
+        rm -rf /var/hostvn/ggdrive/"${domain:?}"
         crontab -u root -l 2>/dev/null | grep -vE "gg_drive_one[[:space:]]+${domain}([[:space:]]|>|$)" | crontab -u root -
     fi
     if [ -f "/var/hostvn/onedrive/${domain}" ]; then
-        rm -rf /var/hostvn/onedrive/"${domain}"
+        rm -rf /var/hostvn/onedrive/"${domain:?}"
         crontab -u root -l 2>/dev/null | grep -vE "backup_onedrive_one[[:space:]]+${domain}([[:space:]]|>|$)" | crontab -u root -
     fi
     if [ -d "${SSL_DIR}/${domain}" ]; then
         rm -rf "${SSL_DIR}"/"${domain:?}"
     fi
     if [ -d "/root/.acme.sh/${domain}" ]; then
-        rm -rf "/root/.acme.sh/${domain}"
+        rm -rf "/root/.acme.sh/${domain:?}"
     fi
     if [ -d "${PAGESPEED_DIR}/${domain}" ]; then
         rm -rf "${PAGESPEED_DIR}"/"${domain:?}"
     fi
-
-    check_nginx_cache=$(grep -w "${username}" "${NGINX_CONF_DIR}/extra/nginx_cache.conf")
-    if [ -n "${check_nginx_cache}" ]; then
-        sed -i "/${username}/d" "${NGINX_CONF_DIR}"/extra/nginx_cache.conf
-    fi
 }
 
 _remove_path() {
-    if [ -d "/home/${username}" ]; then
+    if [ -n "${username}" ] && [ -d "/home/${username}" ]; then
         # shellcheck disable=SC2115
-        rm -rf /home/"${username}"
-    fi
-    if [ -f "${vhost_config}" ]; then
-        rm -rf "${vhost_config}"
+        rm -rf /home/"${username:?}"
     fi
     if [ -f "${USER_DIR}/.${domain}.conf" ]; then
-        rm -rf "${USER_DIR}"/."${domain}".conf
+        rm -rf "${USER_DIR}"/."${domain:?}".conf
     fi
     if [ -f "${php_config_file}" ]; then
-        rm -rf "${php_config_file}"
+        rm -rf "${php_config_file:?}"
     fi
 }
 
@@ -132,26 +121,59 @@ _run() {
     _confirm
     if [[ "${confirm_destroy_domain}" =~ ^([yY])$ ]]; then
         _set_var
-        _destroy_db
 
-        _destroy_user "$username"
+        nginx_bak_begin || return 1
+        if ! nginx_bak_track \
+            "${vhost_config}" \
+            "${NGINX_CONF_DIR}/php/${domain}" \
+            "${NGINX_CONF_DIR}/extra/nginx_cache.conf"; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+            return 1
+        fi
 
-        _remove_path
-        _destroy_other
-        if nginx -t; then
-            _restart_service
-            # Che do Cloudflare Tunnel: xoa DNS cua domain khoi Cloudflare
-            if grep -q "^network_mode=tunnel" "${FILE_INFO}" 2>/dev/null; then
-                bash /var/hostvn/menu/tunnel/cf_tunnel.sh del-dns "${domain}" >/dev/null 2>&1
+        if [ -f "${vhost_config}" ]; then
+            rm -rf "${vhost_config:?}" || { nginx_bak_rollback; return 1; }
+        fi
+        if [ -d "${NGINX_CONF_DIR}/php/${domain}" ]; then
+            rm -rf "${NGINX_CONF_DIR}"/php/"${domain:?}" || { nginx_bak_rollback; return 1; }
+        fi
+        if [ -n "${username}" ]; then
+            check_nginx_cache=$(grep -w "${username}" "${NGINX_CONF_DIR}/extra/nginx_cache.conf" 2>/dev/null)
+            if [ -n "${check_nginx_cache}" ]; then
+                sed -i "/${username}/d" "${NGINX_CONF_DIR}"/extra/nginx_cache.conf || { nginx_bak_rollback; return 1; }
             fi
-            clear
-            printf "%s\n" "${GREEN}Xoa Domain thanh cong.${NC}"
-        else
-            clear
-            nginx -t
+        fi
+
+        if ! nginx_safe_reload reload; then
             printf "%s\n" "${RED}${lang_error_vhost}${NC}"
             printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
         fi
+
+        _destroy_db
+        _destroy_user "$username"
+        _remove_path
+        _destroy_other
+
+        local php_rc=0
+        if [ -n "${php1_version:-}" ]; then
+            systemctl restart "php${php1_version}-fpm" || php_rc=1
+        fi
+        if [ "${php2_release:-}" == "yes" ] && [ -n "${php2_version:-}" ]; then
+            systemctl restart "php${php2_version}-fpm" || php_rc=1
+        fi
+
+        # Che do Cloudflare Tunnel: xoa DNS cua domain khoi Cloudflare
+        if grep -q "^network_mode=tunnel" "${FILE_INFO}" 2>/dev/null; then
+            bash /var/hostvn/menu/tunnel/cf_tunnel.sh del-dns "${domain}" >/dev/null 2>&1
+        fi
+        if [ "${php_rc}" -ne 0 ]; then
+            printf "%s\n" "${RED}Khoi dong lai PHP-FPM that bai.${NC}"
+            return 1
+        fi
+        clear
+        printf "%s\n" "${GREEN}Xoa Domain thanh cong.${NC}"
     else
         clear
         printf "%s\n" "${RED}Ban da chon huy thao tac.${NC}"

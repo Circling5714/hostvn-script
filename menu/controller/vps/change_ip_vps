@@ -42,21 +42,29 @@ _input_ip(){
 }
 
 _run(){
-    sed -i "s/${IPADDRESS}/${new_ip}/g" "${NGINX_CONF_DIR}"/web_apps.conf
-    sed -i '/IPADDRESS/d' /var/hostvn/ipaddress
-    cat >> "/var/hostvn/ipaddress" <<EOchange_ip
+    nginx_bak_begin || return 1
+    if ! nginx_bak_track "${NGINX_CONF_DIR}/web_apps.conf"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+        return 1
+    fi
+    if ! sed -i "s/${IPADDRESS}/${new_ip}/g" "${NGINX_CONF_DIR}"/web_apps.conf; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Cap nhat cau hinh Nginx that bai.${NC}"
+        return 1
+    fi
+    if nginx_safe_reload reload; then
+        sed -i '/IPADDRESS/d' /var/hostvn/ipaddress
+        cat >> "/var/hostvn/ipaddress" <<EOchange_ip
 IPADDRESS="${new_ip}"
 EOchange_ip
-    if nginx -t; then
-        systemctl reload nginx
         clear
         printf "%s\n" "${GREEN}Doi IP VPS thanh cong.${NC}"
         printf "%s\n" "${GREEN}Vui long thoat menu va mo lai de thay doi co hieu luc.${NC}"
     else
-        clear
-        nginx -t
         printf "%s\n" "${RED}${lang_error_vhost}${NC}"
         printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
     fi
 }
 
