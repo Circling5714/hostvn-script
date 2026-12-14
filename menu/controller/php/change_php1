@@ -17,7 +17,7 @@ source /var/hostvn/menu/helpers/variable_php
 _confirm(){
     while true
     do
-        read -r -p "Ban co muon thay doi phien ban PHP mac dinh khong ? (y/n) " prompt_php1
+        read -r -p "Ban co muon thay doi phien ban PHP mac dinh khong ? (y/n) " prompt_php1 || exit 0
         echo
         if [[ "${prompt_php1}" =~ ^([yY])$ || "${prompt_php1}" =~ ^([nN])$ ]];
         then
@@ -66,7 +66,7 @@ _select_php_ver(){
                 break
                 ;;
             esac
-        done
+        done || exit 0
         echo
 
         if [[ " ${PHP_LIST[*]} " == *" ${PHP1_VERSION_NEW} "* ]]; then

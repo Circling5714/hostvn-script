@@ -48,7 +48,7 @@ _select_remote_action() {
 _confirm_enable_remote_mysql() {
     printf "%s\n" "${RED}Luu y: Viec bat Remote Mysql lam giam tinh bao mat. Can trong khi su dung.${NC}"
     while true; do
-        read -r -p "Xac nhan bat Remote Mysql? (y/n): " confirm_enable_remote
+        read -r -p "Xac nhan bat Remote Mysql? (y/n): " confirm_enable_remote || exit 0
         echo
         if [[ "${confirm_enable_remote}" =~ ^([yY])$ || "${confirm_enable_remote}" =~ ^([nN])$ ]]; then
             break
@@ -82,7 +82,7 @@ _enable_remote_mysql() {
         if [ -z "${user_remote_mysql}" ]; then
             while true; do
                 echo "Username khong chua ky tu dac biet va dai 5 - 8 ky tu."
-                read -r -p "Nhap vao User Remote Mysql muon tao: " user_remote_mysql
+                read -r -p "Nhap vao User Remote Mysql muon tao: " user_remote_mysql || exit 0
                 echo
                 if ! if_mysql_user_exists "${user_remote_mysql}"; then
                     break
@@ -127,7 +127,7 @@ _enable_remote_mysql() {
 
 _confirm_disable_remote_mysql() {
     while true; do
-        read -r -p "Ban muon tat Remote Mysql? (y/n): " confirm_disable_remote
+        read -r -p "Ban muon tat Remote Mysql? (y/n): " confirm_disable_remote || exit 0
         echo
         if [[ "${confirm_disable_remote}" =~ ^([yY])$ || "${confirm_disable_remote}" =~ ^([nN])$ ]]; then
             break

@@ -18,7 +18,7 @@ source /var/hostvn/menu/helpers/function
 _confirm(){
     while true
     do
-        read -r -p "Ban muon cai dat Redis ? (y/n) " prompt_redis
+        read -r -p "Ban muon cai dat Redis ? (y/n) " prompt_redis || exit 0
         echo
         if [[ "${prompt_redis}" =~ ^([yY])$ || "${prompt_redis}" =~ ^([nN])$ ]]; then
             break

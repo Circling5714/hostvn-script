@@ -109,7 +109,7 @@ _enable_webp(){
     if [ ! -d "/home/${user}/${domain}/public_html/wp-content/plugins/webp-express" ]; then
         prompt_inst_webp_express="n"
         while true; do
-            read -r -p "Ban chua cai dat plugins webp-express, ban co muon cai dat no khong ? (y/n) " prompt_inst_webp_express
+            read -r -p "Ban chua cai dat plugins webp-express, ban co muon cai dat no khong ? (y/n) " prompt_inst_webp_express || exit 0
             echo
             if [[ "${prompt_inst_webp_express}" =~ ^([yY])$ || "${prompt_inst_webp_express}" =~ ^([nN])$ ]]; then
                 break

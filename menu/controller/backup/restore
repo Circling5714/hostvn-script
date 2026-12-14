@@ -96,7 +96,7 @@ _create_drive_connect() {
     if [[ "${prompt_connect_drive}" =~ ^([yY])$ ]]; then
         while true; do
             echo "Ten ket noi khong chua ky tu dac biet va dai 5 ky tu tro len."
-            read -r -p "Nhap vao ten ket noi muon tao (Viet lien, khong dau) [0 = Thoat]: " remote_name
+            read -r -p "Nhap vao ten ket noi muon tao (Viet lien, khong dau) [0 = Thoat]: " remote_name || exit 0
             echo
             if validate_user "${remote_name}" || [ "${remote_name}" == "0" ]; then
                 break
@@ -537,7 +537,7 @@ _restore_full() {
 _run() {
     clear
     while true; do
-        read -r -p "Ban muon khoi phuc du lieu ? (y/n) " prompt_restore
+        read -r -p "Ban muon khoi phuc du lieu ? (y/n) " prompt_restore || exit 0
         echo
         if [[ "${prompt_restore}" =~ ^([yY])$ || "${prompt_restore}" =~ ^([nN])$ ]]; then
             break

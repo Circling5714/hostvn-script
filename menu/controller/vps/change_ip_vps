@@ -16,7 +16,7 @@ source /var/hostvn/menu/helpers/function
 _confirm(){
     while true
     do
-        read -r -p "Ban chac chan muon thay doi IP (y/n): " confirm_ip
+        read -r -p "Ban chac chan muon thay doi IP (y/n): " confirm_ip || exit 0
         echo
         if [[ "$confirm_ip" =~ ^([yY][eE][sS]|[yY])$ ]]; then
             break
@@ -30,7 +30,7 @@ _confirm(){
 _input_ip(){
     while true
     do
-        read -r -p "Nhap vao IP moi [0 = Thoat]: " new_ip
+        read -r -p "Nhap vao IP moi [0 = Thoat]: " new_ip || exit 0
         echo
         if valid_ip "${new_ip}" || [ "${new_ip}" == "0" ]; then
             break

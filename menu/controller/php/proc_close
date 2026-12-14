@@ -22,7 +22,7 @@ _run() {
     if [ -n "${proc_close}" ]; then
         printf "${RED}%s${NC}\n" "Cho phep su dung proc_close se lam giam muc do bao mat cua VPS."
         while true; do
-            read -r -p "Ban muon enable proc_close function ? (y/n) " prompt_enable_proc_close
+            read -r -p "Ban muon enable proc_close function ? (y/n) " prompt_enable_proc_close || exit 0
             echo
             if [[ "${prompt_enable_proc_close}" =~ ^([yY])$ || "${prompt_enable_proc_close}" =~ ^([nN])$ ]]; then
                 break
@@ -46,7 +46,7 @@ END
         fi
     else
         while true; do
-            read -r -p "Ban muon disable proc_close function ? (y/n) " prompt_disable_proc_close
+            read -r -p "Ban muon disable proc_close function ? (y/n) " prompt_disable_proc_close || exit 0
             echo
             if [[ "${prompt_disable_proc_close}" =~ ^([yY])$ || "${prompt_disable_proc_close}" =~ ^([nN])$ ]]; then
                 break

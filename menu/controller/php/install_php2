@@ -29,7 +29,7 @@ _set_var(){
 _confirm(){
     while true
     do
-        read -r -p "Ban co muon cai dat phien ban PHP 2 khong ? (y/n) " prompt_install_php2
+        read -r -p "Ban co muon cai dat phien ban PHP 2 khong ? (y/n) " prompt_install_php2 || exit 0
         echo
         if [[ "${prompt_install_php2}" =~ ^([yY])$ || "${prompt_install_php2}" =~ ^([nN])$ ]];
         then
@@ -51,7 +51,7 @@ _select_php_ver(){
                 break
                 ;;
             esac
-        done
+        done || exit 0
         echo
 
         if [[ " ${PHP_LIST[*]} " == *" ${PHP2_VERSION} "* ]]; then

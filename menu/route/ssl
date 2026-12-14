@@ -21,7 +21,7 @@ do
     printf "%s1. SSL Let's Encrypt%s\n" "${GREEN}" "${NC}"
     printf "%s2. SSL tra phi%s\n" "${GREEN}" "${NC}"
     printf "%s==================%s\n" "${GREEN}" "${NC}"
-    read -r -p " ${SELECT_OPTION} " CHOICE
+    read -r -p " ${SELECT_OPTION} " CHOICE || exit 0
     if [ -z "${CHOICE}" ]
     then
         CHOICE=1

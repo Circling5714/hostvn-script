@@ -89,7 +89,7 @@ _nodejs_proxy_port(){
     clear
     printf "%s\n" "${GREEN}Luu y: IP Server trong config Nodejs can duoc sua thanh${NC} ${RED}127.0.0.1${NC}"
     while true; do
-        read -r -p "Nhap Port Nodejs: " proxy_port
+        read -r -p "Nhap Port Nodejs: " proxy_port || exit 0
         if valid_number "${proxy_port}"; then
             break
         else

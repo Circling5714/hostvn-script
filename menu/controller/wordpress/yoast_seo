@@ -111,7 +111,7 @@ _enable_yoast_seo() {
     check_rank_math_seo=$(grep -rnw "${VHOST_DIR}/${domain}.conf" -e "rank_math_seo")
     if [ -n "${check_rank_math_seo}" ]; then
         while true; do
-            read -r -p "Phat hien cau hinh Rank Math Seo. Ban co muon xoa cau hinh Rank Math Seo khong ? (y/n) " del_rank_math_seo
+            read -r -p "Phat hien cau hinh Rank Math Seo. Ban co muon xoa cau hinh Rank Math Seo khong ? (y/n) " del_rank_math_seo || exit 0
             echo
             if [[ "${del_rank_math_seo}" =~ ^([yY])$ ]]; then
                 sed -i '/rank_math_seo/d' "${VHOST_DIR}/${domain}.conf" || return 1

@@ -104,7 +104,7 @@ _select_domain_disable_cache() {
 
 _confirm_enable_cache() {
     while true; do
-        read -r -p "Ban co muon cau hinh Nginx cache cho website ${domain} khong (y/n)? " prompt_enable_cache
+        read -r -p "Ban co muon cau hinh Nginx cache cho website ${domain} khong (y/n)? " prompt_enable_cache || exit 0
         echo
         if [[ "${prompt_enable_cache}" =~ ^([yY])$ || "${prompt_enable_cache}" =~ ^([nN])$ ]]; then
             break
@@ -116,7 +116,7 @@ _confirm_enable_cache() {
 
 _confirm_disable_cache() {
     while true; do
-        read -r -p "Ban muon tat Nginx cache cho website ${domain} (y/n)? " prompt_disable_cache
+        read -r -p "Ban muon tat Nginx cache cho website ${domain} (y/n)? " prompt_disable_cache || exit 0
         echo
         if [[ "${prompt_disable_cache}" =~ ^([yY])$ || "${prompt_disable_cache}" =~ ^([nN])$ ]]; then
             break

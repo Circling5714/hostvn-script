@@ -25,7 +25,7 @@ _input(){
     false
     while [ $? -eq 1 ]
     do
-        read -r -p "Nhap domain moi (Khong co www) [0 = Thoat]: " newDomain
+        read -r -p "Nhap domain moi (Khong co www) [0 = Thoat]: " newDomain || exit 0
         if [ "${newDomain}" == "0" ]; then
             break
         else

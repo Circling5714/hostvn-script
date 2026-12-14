@@ -13,6 +13,6 @@
 if [[ "$(ls -A /var/hostvn/wpcron)" ]]; then
    for domains in /var/hostvn/wpcron/* ; do
         domain=${domains##*/}
-        wget -q -O - http://"${domain}"/wp-cron.php?doing_wp_cron >/dev/null 2>&1
+        wget -q --timeout=30 --tries=1 -O - http://"${domain}"/wp-cron.php?doing_wp_cron >/dev/null 2>&1
     done
 fi

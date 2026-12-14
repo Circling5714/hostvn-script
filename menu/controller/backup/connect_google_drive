@@ -24,7 +24,7 @@ _input() {
     echo
     
     while true; do
-        read -r -p "1. Nhap Remote Name [Default: gdrive, 0 = Thoat]: " remote_name
+        read -r -p "1. Nhap Remote Name [Default: gdrive, 0 = Thoat]: " remote_name || exit 0
         remote_name="${remote_name:-gdrive}"
         if [ "${remote_name}" == "0" ]; then return 1; fi
         if validate_user "${remote_name}"; then break; fi
@@ -32,13 +32,13 @@ _input() {
     done
 
     while true; do
-        read -r -p "2. Nhap Google Client ID: " client_id
+        read -r -p "2. Nhap Google Client ID: " client_id || exit 0
         if [ -n "${client_id}" ]; then break; fi
         printf "%s\n" "${RED}Client ID khong duoc de trong!${NC}"
     done
 
     while true; do
-        read -r -p "3. Nhap Google Client Secret: " client_secret
+        read -r -p "3. Nhap Google Client Secret: " client_secret || exit 0
         if [ -n "${client_secret}" ]; then break; fi
         printf "%s\n" "${RED}Client Secret khong duoc de trong!${NC}"
     done
@@ -46,7 +46,7 @@ _input() {
     while true; do
         echo
         echo "4. Dan doan Token JSON (chuoi {\"access_token\":...} thu duoc sau khi dang nhap):"
-        read -r -p "   Token JSON: " config_token
+        read -r -p "   Token JSON: " config_token || exit 0
         if [ -n "${config_token}" ]; then break; fi
         printf "%s\n" "${RED}Token JSON khong duoc de trong!${NC}"
     done

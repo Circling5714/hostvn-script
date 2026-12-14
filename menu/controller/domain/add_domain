@@ -22,7 +22,7 @@ echo ""
 _input() {
     false
     while [ $? -eq 1 ]; do
-        read -r -p "Nhap domain (Khong co www) [0 = Thoat]: " domain
+        read -r -p "Nhap domain (Khong co www) [0 = Thoat]: " domain || exit 0
         if [ "${domain}" == "0" ]; then
             domain=0
             break
@@ -169,7 +169,7 @@ END
 _wp_auto_install() {
     if [[ "${prompt_inst_wp}" =~ ^([yY])$ ]]; then
         while true; do
-            read -r -p "Ban co muon thay doi database prefix khong (Mac dinh la wp_)? (y/n) " prompt_prefix
+            read -r -p "Ban co muon thay doi database prefix khong (Mac dinh la wp_)? (y/n) " prompt_prefix || exit 0
             echo
             if [[ "${prompt_prefix}" =~ ^([yY])$ || "${prompt_prefix}" =~ ^([nN])$ ]]; then
                 break
@@ -239,7 +239,7 @@ EOF
 
 _confirm_create_db() {
     while true; do
-        read -r -p "Ban co muon tao san Database va user Mysql khong (y/n)? " prompt_create_db
+        read -r -p "Ban co muon tao san Database va user Mysql khong (y/n)? " prompt_create_db || exit 0
         echo
         if [[ "${prompt_create_db}" =~ ^([yY])$ || "${prompt_create_db}" =~ ^([nN])$ ]]; then
             break
@@ -250,7 +250,7 @@ _confirm_create_db() {
 
     if [[ "${prompt_create_db}" =~ ^([yY])$ ]]; then
         while true; do
-            read -r -p "Ban co muon tao random ten Database va random User Mysql khong (y/n)? " prompt_random_mysql
+            read -r -p "Ban co muon tao random ten Database va random User Mysql khong (y/n)? " prompt_random_mysql || exit 0
             echo
             if [[ "${prompt_random_mysql}" =~ ^([yY])$ || "${prompt_random_mysql}" =~ ^([nN])$ ]]; then
                 break
@@ -265,7 +265,7 @@ _confirm_create_db() {
         else
             while true; do
                 printf "%s\n" "${RED}User Mysql chi duoc phep chua chu cai viet thuong, chu so va dau gach duoi.${NC}"
-                read -r -p "Nhap vao User Mysql muon tao? " db_user
+                read -r -p "Nhap vao User Mysql muon tao? " db_user || exit 0
                 echo
                 if validate_db_name "${db_user}"; then
                     break
@@ -276,7 +276,7 @@ _confirm_create_db() {
 
             while true; do
                 printf "%s\n" "${RED}Ten database chi duoc phep chua chu cai viet thuong, chu so va dau gach duoi.${NC}"
-                read -r -p "Nhap vao Ten database muon tao? " db_name
+                read -r -p "Nhap vao Ten database muon tao? " db_name || exit 0
                 echo
                 if validate_db_name "${db_name}"; then
                     break
@@ -291,7 +291,7 @@ _confirm_create_db() {
 
         clear
         while true; do
-            read -r -p "Ban co muon tao random mat khau Mysql khong (y/n)? " prompt_random_mysql_pass
+            read -r -p "Ban co muon tao random mat khau Mysql khong (y/n)? " prompt_random_mysql_pass || exit 0
             echo
             if [[ "${prompt_random_mysql_pass}" =~ ^([yY])$ || "${prompt_random_mysql_pass}" =~ ^([nN])$ ]]; then
                 break
@@ -520,7 +520,7 @@ _run() {
             if [ "${SOURCE}" == "nodejs" ]; then
                 printf "%s\n" "${GREEN}Luu y: IP Server trong config Nodejs can duoc sua thanh${NC} ${RED}127.0.0.1${NC}"
                 while true; do
-                    read -r -p "Nhap Port Nodejs: " proxy_port
+                    read -r -p "Nhap Port Nodejs: " proxy_port || exit 0
                     if valid_number "${proxy_port}"; then
                         break
                     else

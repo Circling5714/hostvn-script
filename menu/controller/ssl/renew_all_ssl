@@ -70,7 +70,7 @@ _install_acme_if_not_exists(){
         if [ -z "${admin_email}" ]; then
             while true
             do
-                read -r -p "${INPUT_EMAIL}" admin_email
+                read -r -p "${INPUT_EMAIL}" admin_email || exit 0
                 echo
                 if [[ "${admin_email}" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,4}$ ]]; then
                     break

@@ -15,7 +15,7 @@ source /var/hostvn/menu/helpers/function
 
 _backup_confirm() {
     while true; do
-        read -r -p "Ban co muon backup du lieu truoc khi toi uu khong? (y/n) " prompt_backup
+        read -r -p "Ban co muon backup du lieu truoc khi toi uu khong? (y/n) " prompt_backup || exit 0
         echo
         if [[ "${prompt_backup}" =~ ^([yY])$ || "${prompt_backup}" =~ ^([nN])$ ]]; then
             break
@@ -57,7 +57,7 @@ _run() {
     else
         while true; do
             echo "Nhap vao duong dan thu muc chua anh. Vi du: Voi Laravel co the nhap: public/uploads"
-            read -r -p "Nhap duong dan toi thu muc chua anh [0 = Thoat]: " uploads_path
+            read -r -p "Nhap duong dan toi thu muc chua anh [0 = Thoat]: " uploads_path || exit 0
             echo
             if [[ -d "/home/${user}/${domain}/public_html/${uploads_path}" || "${uploads_path}" == "0" ]]; then
                 break

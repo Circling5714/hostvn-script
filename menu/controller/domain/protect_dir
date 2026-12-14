@@ -139,7 +139,7 @@ END
                             break
                             ;;
                         esac
-                    done
+                    done || exit 0
                     if [[ " ${list_dir[*]} " == *" ${path} "* || "${path}" == 0 ]]; then
                         break
                     else

@@ -216,7 +216,7 @@ _wp_auto_install_info(){
     while true
     do
         echo "Username khong chua ky tu dac biet va dai 5 ky tu tro len."
-        read -r -p "${INPUT_WP_ADMIN}" admin_user
+        read -r -p "${INPUT_WP_ADMIN}" admin_user || exit 0
         LEN=${#admin_user}
         echo
         if validate_user "${admin_user}" && [[ $LEN -ge 5 ]] && [ "${admin_user}" != "admin" ] ; then
@@ -234,7 +234,7 @@ _wp_auto_install_info(){
 
     while true
     do
-        read -r -p "${INPUT_EMAIL}" admin_email
+        read -r -p "${INPUT_EMAIL}" admin_email || exit 0
         echo
         if [[ "${admin_email}" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,4}$ ]]; then
             break

@@ -22,7 +22,7 @@ RCLONE_CONF_FILE="/root/.config/rclone/rclone.conf"
 _input_name() {
     while true; do
         echo "${lang_remote_name_notify:-Ten ket noi viet lien, khong dau, khong ky tu dac biet.}"
-        read -r -p "Input Remote Name [0 = Exit]: " remote_name
+        read -r -p "Input Remote Name [0 = Exit]: " remote_name || exit 0
         echo
         if validate_user "${remote_name}" || [ "${remote_name}" == "0" ]; then
             break
@@ -68,7 +68,7 @@ _input_credentials() {
     read -r -p "Region (Enter de bo qua): " s3_region
 
     while true; do
-        read -r -p "Ten Bucket (da tao san tren S3) [0 = Exit]: " s3_bucket
+        read -r -p "Ten Bucket (da tao san tren S3) [0 = Exit]: " s3_bucket || exit 0
         [[ "${s3_bucket}" == "0" ]] && { s3_provider="cancel"; return; }
         [ -n "${s3_bucket}" ] && break
         printf "%s\n" "${RED}Bucket khong duoc de trong.${NC}"

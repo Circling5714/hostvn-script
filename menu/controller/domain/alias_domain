@@ -117,7 +117,7 @@ _destroy_alias_domain() {
 _input_alias_domain() {
     false
     while [ $? -eq 1 ]; do
-        read -r -p "Nhap domain Parked/Alias (Khong co www) [0 = Thoat]: " alias_domain
+        read -r -p "Nhap domain Parked/Alias (Khong co www) [0 = Thoat]: " alias_domain || exit 0
         if [ "${alias_domain}" == "0" ]; then
             break
         else

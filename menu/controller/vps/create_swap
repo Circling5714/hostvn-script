@@ -44,7 +44,7 @@ _create_swap() {
         REGEX_NUMBER='^[0-9]+$'
         while true; do
             echo "Nhap vao dung luong swap muon tao. (VD: 1G nhap so 1, 2G nhap so 2)"
-            read -r -p "Nhap vao dung luong swap muon tao (Nhap 0 de huy tao swap): " swap_size
+            read -r -p "Nhap vao dung luong swap muon tao (Nhap 0 de huy tao swap): " swap_size || exit 0
             if [[ ${swap_size} =~ ${REGEX_NUMBER} ]]; then
                 break
             else

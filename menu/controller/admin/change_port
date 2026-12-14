@@ -27,7 +27,7 @@ _set_var() {
 
 _input() {
     while true; do
-        read -r -p "Input port [0 = Exit]: " new_port
+        read -r -p "Input port [0 = Exit]: " new_port || exit 0
         if [[ ${new_port} =~ ^-?[0-9]+$ ]]; then
             break
         else

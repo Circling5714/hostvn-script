@@ -44,7 +44,7 @@ do
     printf "%s2. ${lang_add_website_to_black_list}%s\n" "${GREEN}" "${NC}"
     printf "%s3. ${lang_remove_website_from_black_list}%s\n" "${GREEN}" "${NC}"
     printf "%s========================================%s\n" "${GREEN}" "${NC}"
-    read -r -p " ${SELECT_OPTION} " CHOICE
+    read -r -p " ${SELECT_OPTION} " CHOICE || exit 0
     if [ -z "${CHOICE}" ]
     then
         CHOICE=1

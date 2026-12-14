@@ -22,7 +22,7 @@ do
     printf "${GREEN}%s${NC}\n" "1. Update plugins"
     printf "${GREEN}%s${NC}\n" "2. Deactivate all plugins (Huy kich hoat toan bo plugins)"
     printf "${GREEN}%s${NC}\n" "========================================"
-    read -r -p " ${SELECT_OPTION} " CHOICE
+    read -r -p " ${SELECT_OPTION} " CHOICE || exit 0
     if [ -z "${CHOICE}" ]
     then
         CHOICE=1

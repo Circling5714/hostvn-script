@@ -23,7 +23,7 @@ _set_var() {
     user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
 
     while true; do
-        read -r -p "Ban co muon su dung thong tin Mysql mac dinh khi them ten mien khong ? (y/n) " prompt_mysql_info
+        read -r -p "Ban co muon su dung thong tin Mysql mac dinh khi them ten mien khong ? (y/n) " prompt_mysql_info || exit 0
         echo
         if [[ "${prompt_mysql_info}" =~ ^([yY])$ || "${prompt_mysql_info}" =~ ^([nN])$ ]]; then
             break
@@ -39,7 +39,7 @@ _set_var() {
     else
         while true; do
             printf "%s\n" "${RED}User Mysql chi duoc phep chua chu cai viet thuong, chu so va dau gach duoi.${NC}"
-            read -r -p "Nhap vao User Mysql ban muon su dung: " db_user
+            read -r -p "Nhap vao User Mysql ban muon su dung: " db_user || exit 0
             echo
             if validate_db_name "${db_user}" && if_mysql_user_exists "${db_user}"; then
                 break
@@ -50,7 +50,7 @@ _set_var() {
 
         while true; do
             printf "%s\n" "${RED}Ten database chi duoc phep chua chu cai viet thuong, chu so va dau gach duoi.${NC}"
-            read -r -p "Nhap vao Ten database muon su dung: " db_name
+            read -r -p "Nhap vao Ten database muon su dung: " db_name || exit 0
             echo
             if validate_db_name "${db_name}" && if_db_exists "${db_name}"; then
                 break
@@ -70,7 +70,7 @@ _set_var() {
 _doc_root_empty() {
     if docroot_empty_or_not "$user" "$domain"; then
         while true; do
-            read -r -p "Thu muc public_html dang co du lieu. Ban co muon xoa du lieu khong ? (y/n) " prompt_install
+            read -r -p "Thu muc public_html dang co du lieu. Ban co muon xoa du lieu khong ? (y/n) " prompt_install || exit 0
             echo
             if [[ "${prompt_install}" =~ ^([yY])$ || "${prompt_install}" =~ ^([nN])$ ]]; then
                 break
@@ -80,7 +80,7 @@ _doc_root_empty() {
         done
     else
         while true; do
-            read -r -p "Ban muon cai dat WordPress tu dong ? (y/n) " prompt_install
+            read -r -p "Ban muon cai dat WordPress tu dong ? (y/n) " prompt_install || exit 0
             echo
             if [[ "${prompt_install}" =~ ^([yY])$ || "${prompt_install}" =~ ^([nN])$ ]]; then
                 break
@@ -96,7 +96,7 @@ _database_empty() {
         prompt_install="y"
     else
         while true; do
-            read -r -p "Database dang co du lieu. Ban co muon xoa du lieu hien co khong ? (y/n) " prompt_install
+            read -r -p "Database dang co du lieu. Ban co muon xoa du lieu hien co khong ? (y/n) " prompt_install || exit 0
             echo
             if [[ "${prompt_install}" =~ ^([yY])$ || "${prompt_install}" =~ ^([nN])$ ]]; then
                 break
@@ -109,7 +109,7 @@ _database_empty() {
 
 _change_prefix() {
     while true; do
-        read -r -p "Ban co muon thay doi database prefix khong (Mac dinh la wp_)? (y/n) " prompt_prefix
+        read -r -p "Ban co muon thay doi database prefix khong (Mac dinh la wp_)? (y/n) " prompt_prefix || exit 0
         echo
         if [[ "${prompt_prefix}" =~ ^([yY])$ || "${prompt_prefix}" =~ ^([nN])$ ]]; then
             break

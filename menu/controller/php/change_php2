@@ -17,7 +17,7 @@ source /var/hostvn/menu/helpers/variable_php
 _confirm(){
     while true
     do
-        read -r -p "Ban co muon thay doi phien ban PHP 2 khong ? (y/n) " prompt_php2
+        read -r -p "Ban co muon thay doi phien ban PHP 2 khong ? (y/n) " prompt_php2 || exit 0
         echo
         if [[ "${prompt_php2}" =~ ^([yY])$ || "${prompt_php2}" =~ ^([nN])$ ]];
         then
@@ -65,7 +65,7 @@ _select_php_ver(){
                 break
                 ;;
             esac
-        done
+        done || exit 0
         echo
 
         if [[ " ${PHP_LIST[*]} " == *" ${PHP2_VERSION_NEW} "* ]]; then

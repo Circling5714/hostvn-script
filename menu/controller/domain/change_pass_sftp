@@ -17,7 +17,7 @@ _run(){
     user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
 
      while true; do
-        read -r -p "Nhap vao mat khau moi dai tu 8 ky tu tro len [0 = thoat]: " new_password
+        read -r -p "Nhap vao mat khau moi dai tu 8 ky tu tro len [0 = thoat]: " new_password || exit 0
         PASS_LEN=${#new_password}
         if [[ ${PASS_LEN} -ge 8 || "${new_password}" == "0" ]]; then
             break

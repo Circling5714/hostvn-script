@@ -23,7 +23,7 @@ _set_var() {
 
 _backup_confirm() {
     while true; do
-        read -r -p "Ban co muon backup du lieu truoc khi doi mat khau admin khong? (y/n) " prompt_backup
+        read -r -p "Ban co muon backup du lieu truoc khi doi mat khau admin khong? (y/n) " prompt_backup || exit 0
         echo
         if [[ "${prompt_backup}" =~ ^([yY])$ || "${prompt_backup}" =~ ^([nN])$ ]]; then
             break
@@ -36,7 +36,7 @@ _backup_confirm() {
 
 _input() {
     while true; do
-        read -r -p "Nhap ID cua tai khoan admin muon doi mat khau [0 = Thoat]: " admin_id
+        read -r -p "Nhap ID cua tai khoan admin muon doi mat khau [0 = Thoat]: " admin_id || exit 0
         echo
         if valid_number "${admin_id}"; then
             break

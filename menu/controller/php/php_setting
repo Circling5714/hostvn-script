@@ -62,7 +62,7 @@ _input_parameter(){
     while true
     do
         printf "%s\n" "Thong so ${parameter} hien tai la: ${RED}${current_parameter_value}${NC}"
-        read -r -p "Nhap vao thong so moi (Ex: 120) [0 = Thoat]: " num
+        read -r -p "Nhap vao thong so moi (Ex: 120) [0 = Thoat]: " num || exit 0
         echo
         if [[ "${num}" =~ ^[0-9]+$ ]]; then
             break

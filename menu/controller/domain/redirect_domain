@@ -102,7 +102,7 @@ _destroy_redirect_domain() {
 _input_redirect_domain() {
     false
     while [ $? -eq 1 ]; do
-        read -r -p "Nhap Redirect domain (Khong co www) [0 = Thoat]: " redirect_domain
+        read -r -p "Nhap Redirect domain (Khong co www) [0 = Thoat]: " redirect_domain || exit 0
         if [ "${redirect_domain}" == "0" ]; then
             break
         else

@@ -31,7 +31,7 @@ _confirm_update(){
 
     while true
     do
-        read -r -p "Ban co muon cap nhat ${AUTHOR} Script khong ? (y/n) " prompt_update
+        read -r -p "Ban co muon cap nhat ${AUTHOR} Script khong ? (y/n) " prompt_update || exit 0
         echo
         if [[ "${prompt_update}" =~ ^([yY])$ || "${prompt_update}" =~ ^([nN])$ ]]; then
             break

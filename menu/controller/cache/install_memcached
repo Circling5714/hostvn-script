@@ -18,7 +18,7 @@ source /var/hostvn/menu/helpers/function
 _confirm(){
     while true
     do
-        read -r -p "Ban muon cai dat Memcached ? (y/n) " prompt_memcached
+        read -r -p "Ban muon cai dat Memcached ? (y/n) " prompt_memcached || exit 0
         echo
         if [[ "${prompt_memcached}" =~ ^([yY])$ || "${prompt_memcached}" =~ ^([nN])$ ]]; then
             break

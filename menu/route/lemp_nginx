@@ -14,12 +14,6 @@
 
 CHOICE=1
 
-nginx_v=$(
-    nginx -v 2>&1 | grep -o '[0-9.]*$'
-    echo
-)
-nginx_status=$(pgrep -x nginx >/dev/null && printf "%s\n" "${GREEN}Active${NC}" || printf "%s\n" "${GREEN}Inactive (Dead)${NC}")
-
 # Tu dong lay phien ban Nginx moi nhat truc tiep tu kho ma nguon nginx.org
 _detect_latest_nginx(){
     local ver=""
@@ -75,7 +69,7 @@ _build_nginx(){
     rm -rf "${MODULE_PATH:?}"/*
 
     printf "%s\n" "${GREEN}Dang tai ma nguon Nginx ${NGINX_BUILD_VERSION} va cac module...${NC}"
-    if ! wget -qO- "https://nginx.org/download/nginx-${NGINX_BUILD_VERSION}.tar.gz" | tar -xz; then
+    if ! wget --timeout=30 --tries=2 -qO- "https://nginx.org/download/nginx-${NGINX_BUILD_VERSION}.tar.gz" | tar -xz; then
         printf "%s\n" "${RED}Khong tai duoc Nginx phien ban ${NGINX_BUILD_VERSION}. Vui long kiem tra lai phien ban.${NC}"
         return 1
     fi
@@ -85,9 +79,9 @@ _build_nginx(){
     fi
 
     # Fork nginx-modules/ngx_cache_purge tuong thich nginx moi (FRiCKLE goc da ngung phat trien)
-    wget -qO- "https://github.com/nginx-modules/ngx_cache_purge/archive/refs/tags/${ngx_cache_purge_version}.tar.gz" | tar -xz || return 1
-    wget -qO- "https://github.com/openresty/headers-more-nginx-module/archive/refs/tags/v${more_clear_headers_v}.tar.gz" | tar -xz || return 1
-    wget -qO- "https://github.com/vozlt/nginx-module-vts/archive/refs/tags/v${nginx_module_vts_v}.tar.gz" | tar -xz || return 1
+    wget --timeout=30 --tries=2 -qO- "https://github.com/nginx-modules/ngx_cache_purge/archive/refs/tags/${ngx_cache_purge_version}.tar.gz" | tar -xz || return 1
+    wget --timeout=30 --tries=2 -qO- "https://github.com/openresty/headers-more-nginx-module/archive/refs/tags/v${more_clear_headers_v}.tar.gz" | tar -xz || return 1
+    wget --timeout=30 --tries=2 -qO- "https://github.com/vozlt/nginx-module-vts/archive/refs/tags/v${nginx_module_vts_v}.tar.gz" | tar -xz || return 1
     if ! git clone --depth 1 https://github.com/google/ngx_brotli; then
         printf "%s\n" "${RED}Clone ngx_brotli that bai.${NC}"
         return 1
@@ -172,19 +166,23 @@ _build_nginx(){
 
 printf "%s=============================%s\n" "${GREEN}" "${NC}"
 printf "%s        Nginx Manager        %s\n" "${GREEN}" "${NC}"
-printf "%s=============================%s\n" "${GREEN}" "${NC}"
-printf "%sNginx version : %s%s\n" "${GREEN}" "${nginx_v}" "${NC}"
-printf "%s=============================%s\n" "${GREEN}" "${NC}"
-printf "%sStatus: %s%s\n" "${GREEN}" "${nginx_status}" "${NC}"
-printf "%s=============================%s\n" "${GREEN}" "${NC}"
-
 while [ "${CHOICE}" != "0" ]; do
+    nginx_v=$(
+        nginx -v 2>&1 | grep -o '[0-9.]*$'
+        echo
+    )
+    nginx_status=$(pgrep -x nginx >/dev/null && printf "%s\n" "${GREEN}Active${NC}" || printf "%s\n" "${GREEN}Inactive (Dead)${NC}")
+    printf "%s=============================%s\n" "${GREEN}" "${NC}"
+    printf "%sNginx version : %s%s\n" "${GREEN}" "${nginx_v}" "${NC}"
+    printf "%s=============================%s\n" "${GREEN}" "${NC}"
+    printf "%sStatus: %s%s\n" "${GREEN}" "${nginx_status}" "${NC}"
+    printf "%s=============================%s\n" "${GREEN}" "${NC}"
     printf "%s1. Restart Nginx%s\n" "${GREEN}" "${NC}"
     printf "%s2. ${lang_test_nginx_config}%s\n" "${GREEN}" "${NC}"
     printf "%s3. Update Nginx%s\n" "${GREEN}" "${NC}"
     printf "%s4. Rebuild Nginx%s\n" "${GREEN}" "${NC}"
     printf "%s=========================%s\n" "${GREEN}" "${NC}"
-    read -r -p " ${SELECT_OPTION} " CHOICE
+    read -r -p " ${SELECT_OPTION} " CHOICE || exit 0
 
     if [ -z "${CHOICE}" ]; then
         CHOICE=1
@@ -204,8 +202,6 @@ while [ "${CHOICE}" != "0" ]; do
             printf "%s\n" "${RED}${lang_nginx_config_error}${NC}"
             sleep 2
         fi
-
-        lemp_nginx
         ;;
     2)
         clear
@@ -213,7 +209,6 @@ while [ "${CHOICE}" != "0" ]; do
         nginx -t
         sleep 1
         echo
-        lemp_nginx
         ;;
     3)
         clear
@@ -230,7 +225,7 @@ while [ "${CHOICE}" != "0" ]; do
         printf "2. Nhap phien ban Nginx tuy chon (VD: 1.26.3, 1.28.0, %s)\n" "${NGINX_NEW_VERSION}"
         printf "0. Quay lai\n"
         printf "%s==================================================%s\n" "${GREEN}" "${NC}"
-        read -r -p "Nhap lua chon cua ban [1 - 2, 0 = Huy]: " NGINX_UP_CHOICE
+        read -r -p "Nhap lua chon cua ban [1 - 2, 0 = Huy]: " NGINX_UP_CHOICE || exit 0
 
         TARGET_NGINX_VER=""
         case ${NGINX_UP_CHOICE} in
@@ -238,27 +233,24 @@ while [ "${CHOICE}" != "0" ]; do
             TARGET_NGINX_VER="${NGINX_NEW_VERSION}"
             ;;
         2)
-            read -r -p "Nhap phien ban Nginx muon cai dat: " USER_CUSTOM_VER
+            read -r -p "Nhap phien ban Nginx muon cai dat: " USER_CUSTOM_VER || exit 0
             if [[ "${USER_CUSTOM_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
                 TARGET_NGINX_VER="${USER_CUSTOM_VER}"
             else
                 clear
                 printf "%s\n" "${RED}Dinh dang phien ban khong hop le (VD hop le: 1.26.3, 1.30.4).${NC}"
                 sleep 2
-                lemp_nginx
                 continue
             fi
             ;;
         0)
             clear
-            lemp_nginx
             continue
             ;;
         *)
             clear
             printf "%s\n" "${RED}Lua chon khong chinh xac.${NC}"
             sleep 1
-            lemp_nginx
             continue
             ;;
         esac
@@ -277,8 +269,6 @@ while [ "${CHOICE}" != "0" ]; do
             fi
             sleep 2
         fi
-
-        lemp_nginx
         ;;
     4)
         clear
@@ -294,7 +284,6 @@ while [ "${CHOICE}" != "0" ]; do
                     nginx_bak_commit
                     printf "%s\n" "${RED}${lang_nginx_config_error}${NC}"
                     sleep 2
-                    lemp_nginx
                     continue
                 fi
                 CPU_CORES=$(grep -c "processor" /proc/cpuinfo)
@@ -389,7 +378,6 @@ EONGINXCONF
                     nginx_bak_rollback
                     printf "%s\n" "${RED}${lang_nginx_config_error}${NC}"
                     sleep 2
-                    lemp_nginx
                     continue
                 fi
             fi
@@ -404,7 +392,6 @@ EONGINXCONF
             printf "%s\n" "${RED}Rebuild Nginx that bai.${NC}"
         fi
         sleep 2
-        lemp_nginx
         ;;
     0)
         clear

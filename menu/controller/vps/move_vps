@@ -72,7 +72,7 @@ _select_old_os() {
 
 _create_sftp_connect() {
     while true; do
-        read -r -p "Nhap vao IP VPS moi [0 = Thoat]: " new_vps_ip
+        read -r -p "Nhap vao IP VPS moi [0 = Thoat]: " new_vps_ip || exit 0
         echo
         if valid_ip "${new_vps_ip}" || [ "${new_vps_ip}" == "0" ]; then
             break
@@ -84,7 +84,7 @@ _create_sftp_connect() {
 
     if [ "${new_vps_ip}" != "0" ]; then
         while true; do
-            read -r -p "Nhap vao Port SSH cua VPS moi [0 = Thoat]: " ssh_port
+            read -r -p "Nhap vao Port SSH cua VPS moi [0 = Thoat]: " ssh_port || exit 0
             echo
             if [[ "${ssh_port}" =~ ^[0-9]+$ ]]; then
                 break
@@ -96,7 +96,7 @@ _create_sftp_connect() {
 
         if [ "${ssh_port}" != 0 ]; then
             while true; do
-                read -r -p "Nhap vao Mat khau SSH cua VPS moi [0 = Thoat]: " ssh_pwd
+                read -r -p "Nhap vao Mat khau SSH cua VPS moi [0 = Thoat]: " ssh_pwd || exit 0
                 echo
                 if [[ -n "${ssh_pwd}" ]]; then
                     break

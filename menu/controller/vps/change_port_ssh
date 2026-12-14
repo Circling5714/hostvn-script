@@ -28,7 +28,7 @@ _input(){
     clear
     while true
     do
-        read -r -p "Nhap vao port ban muon đoi [0 = Thoat]: " port_new
+        read -r -p "Nhap vao port ban muon đoi [0 = Thoat]: " port_new || exit 0
         echo
         if [[ ${port_new} =~ ^-?[0-9]+$ ]]; then
             break

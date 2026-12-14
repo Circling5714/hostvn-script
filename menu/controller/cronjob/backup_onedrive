@@ -319,7 +319,7 @@ _input_backup_num() {
     echo "VD: Backup hang ngay va nhap 14 - Se luu backup 14 ngay gan nhat - Cac ban cu hon se bi xoa"
     echo "VD: Backup hang tuan va nhap 3 - Se luu backup 3 tuan gan nhat - Cac ban cu hon se bi xoa"
     while true; do
-        read -r -p "Nhap vao lua chon cua ban [0 = Thoat]:" backup_num
+        read -r -p "Nhap vao lua chon cua ban [0 = Thoat]:" backup_num || exit 0
         echo
         if [[ "${backup_num}" =~ ^[0-9]+$ ]]; then
             break

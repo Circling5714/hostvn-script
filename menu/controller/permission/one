@@ -22,7 +22,7 @@ printf "%s\n" "${GREEN}======================${NC}"
 _run(){
     while true
     do
-        read -r -p "Xac nhan phan quyen cho ten mien: ${domain}? (y/n): " confirm
+        read -r -p "Xac nhan phan quyen cho ten mien: ${domain}? (y/n): " confirm || exit 0
         echo
         if [[ "${confirm}" =~ ^([yY])$ || "${confirm}" =~ ^([nN])$ ]]; then
             break

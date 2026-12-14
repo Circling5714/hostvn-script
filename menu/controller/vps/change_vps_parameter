@@ -19,7 +19,7 @@ _confirm(){
     clear
     while true
     do
-        read -r -p "Ban muon cap nhat lai thong so SCRIPT ? (y/n) " prompt_update
+        read -r -p "Ban muon cap nhat lai thong so SCRIPT ? (y/n) " prompt_update || exit 0
         echo
         if [[ "${prompt_update}" =~ ^([yY])$ ]] || [[ "${prompt_update}" =~ ^([nN])$ ]]; then
             break

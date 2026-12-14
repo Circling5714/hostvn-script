@@ -54,7 +54,7 @@ _select_ssl_action() {
 _create_csr(){
     if [[ -f "${SSL_DIR}/${domain}/paid/${domain}.csr" || -f "${SSL_DIR}/${domain}/paid/private.key" ]]; then
         while true; do
-            read -r -p "Ban co muon xoa file CSR cu khong (y/n)? " prompt_delete_old_crt
+            read -r -p "Ban co muon xoa file CSR cu khong (y/n)? " prompt_delete_old_crt || exit 0
             echo
             if [[ "${prompt_delete_old_csr}" =~ ^([yY])$ || "${prompt_delete_old_csr}" =~ ^([nN])$ ]]; then
                 break
@@ -91,7 +91,7 @@ _create_csr(){
 _create_crt(){
     if [ -f "${SSL_DIR}/${domain}/paid/cert.pem" ]; then
         while true; do
-            read -r -p "Ban co muon xoa chung chi cu khong (y/n)? " prompt_delete_old_crt
+            read -r -p "Ban co muon xoa chung chi cu khong (y/n)? " prompt_delete_old_crt || exit 0
             echo
             if [[ "${prompt_delete_old_crt}" =~ ^([yY])$ || "${prompt_delete_old_crt}" =~ ^([nN])$ ]]; then
                 break
@@ -123,7 +123,7 @@ _create_crt(){
 _create_key(){
     if [[ -f "${SSL_DIR}/${domain}/paid/key.pem" ]]; then
         while true; do
-            read -r -p "Ban co muon xoa file Private Key cu khong (y/n)? " prompt_delete_old_key
+            read -r -p "Ban co muon xoa file Private Key cu khong (y/n)? " prompt_delete_old_key || exit 0
             echo
             if [[ "${prompt_delete_old_key}" =~ ^([yY])$ || "${prompt_delete_old_key}" =~ ^([nN])$ ]]; then
                 break

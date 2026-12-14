@@ -186,6 +186,7 @@ _broadcast "HOSTVN Bot da khoi dong (che do: ${BOT_MODE}). Go /help."
 _monitor_loop &
 MON_PID=$!
 trap 'kill ${MON_PID} 2>/dev/null' EXIT
+trap 'exit 0' HUP TERM INT
 
 offset=$(cat "${OFFSET_FILE}" 2>/dev/null || echo 0)
 

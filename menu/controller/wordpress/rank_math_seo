@@ -111,7 +111,7 @@ _enable_rms() {
     check_yoast_seo=$(grep -rnw "${VHOST_DIR}/${domain}.conf" -e "yoast_seo")
     if [ -n "${check_yoast_seo}" ]; then
         while true; do
-            read -r -p "Phat hien cau hinh Yoast Seo. Ban co muon xoa cau hinh Yoast Seo khong ? (y/n) " del_yoast_seo
+            read -r -p "Phat hien cau hinh Yoast Seo. Ban co muon xoa cau hinh Yoast Seo khong ? (y/n) " del_yoast_seo || exit 0
             echo
             if [[ "${del_yoast_seo}" =~ ^([yY])$ ]]; then
                 sed -i '/yoast_seo/d' "${VHOST_DIR}/${domain}.conf" || return 1

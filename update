@@ -712,7 +712,7 @@ EOwebp_express
 fi
 
 if [ ! -f "/usr/local/bin/composer1" ]; then
-    if wget -q -O "${BAK_DIR}/composer.phar" https://getcomposer.org/download/1.10.20/composer.phar && [ -s "${BAK_DIR}/composer.phar" ]; then
+    if wget -q --timeout=30 --tries=2 -O "${BAK_DIR}/composer.phar" https://getcomposer.org/download/1.10.20/composer.phar && [ -s "${BAK_DIR}/composer.phar" ]; then
         mkdir -p /usr/local/bin
         mv -f "${BAK_DIR}/composer.phar" /usr/local/bin/composer1
         chmod +x /usr/local/bin/composer1
@@ -848,12 +848,12 @@ if [ -d /var/hostvn/users ]; then
 fi
 
 MODULE_PATH="/usr/share/nginx_module"
-more_clear_headers_v=$(curl -s "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "more_clear_headers_v=" | cut -f2 -d'=')
+more_clear_headers_v=$(curl -s --connect-timeout 15 --max-time 30 "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "more_clear_headers_v=" | cut -f2 -d'=')
 
 if [[ -n "${more_clear_headers_v}" && ! -d "${MODULE_PATH}/headers-more-nginx-module-${more_clear_headers_v}" ]]; then
-    NGINX_VERSION=$(curl -s "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "nginx_version=" | cut -f2 -d'=')
-    ngx_cache_purge_version=$(curl -s "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "ngx_cache_purge_version=" | cut -f2 -d'=')
-    nginx_module_vts_v=$(curl -s "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "nginx_module_vts_v=" | cut -f2 -d'=')
+    NGINX_VERSION=$(curl -s --connect-timeout 15 --max-time 30 "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "nginx_version=" | cut -f2 -d'=')
+    ngx_cache_purge_version=$(curl -s --connect-timeout 15 --max-time 30 "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "ngx_cache_purge_version=" | cut -f2 -d'=')
+    nginx_module_vts_v=$(curl -s --connect-timeout 15 --max-time 30 "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "nginx_module_vts_v=" | cut -f2 -d'=')
 
     if [ -n "${NGINX_VERSION}" ] && [ -n "${ngx_cache_purge_version}" ] && [ -n "${nginx_module_vts_v}" ]; then
     # Build voi PCRE2 + OpenSSL 3 cua he thong (libpcre3/OpenSSL 1.1.1 da bi go khoi Ubuntu 24.04+)
@@ -865,11 +865,11 @@ if [[ -n "${more_clear_headers_v}" && ! -d "${MODULE_PATH}/headers-more-nginx-mo
 
     rm -rf "${MODULE_PATH:?}"/*
 
-    wget -O- https://nginx.org/download/nginx-"${NGINX_VERSION}".tar.gz | tar -xz
+    wget --timeout=30 --tries=2 -O- https://nginx.org/download/nginx-"${NGINX_VERSION}".tar.gz | tar -xz
     # Fork nginx-modules/ngx_cache_purge tuong thich nginx moi (FRiCKLE goc da ngung phat trien)
-    wget -O- https://github.com/nginx-modules/ngx_cache_purge/archive/refs/tags/"${ngx_cache_purge_version}".tar.gz | tar -xz
-    wget -O- https://github.com/openresty/headers-more-nginx-module/archive/refs/tags/v"${more_clear_headers_v}".tar.gz | tar -xz
-    wget -O- https://github.com/vozlt/nginx-module-vts/archive/refs/tags/v"${nginx_module_vts_v}".tar.gz | tar -xz
+    wget --timeout=30 --tries=2 -O- https://github.com/nginx-modules/ngx_cache_purge/archive/refs/tags/"${ngx_cache_purge_version}".tar.gz | tar -xz
+    wget --timeout=30 --tries=2 -O- https://github.com/openresty/headers-more-nginx-module/archive/refs/tags/v"${more_clear_headers_v}".tar.gz | tar -xz
+    wget --timeout=30 --tries=2 -O- https://github.com/vozlt/nginx-module-vts/archive/refs/tags/v"${nginx_module_vts_v}".tar.gz | tar -xz
 
     git clone --depth 1 https://github.com/google/ngx_brotli
     cd ngx_brotli && git submodule update --init

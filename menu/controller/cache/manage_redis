@@ -31,7 +31,7 @@ while [ "${CHOICE}" != "0" ]; do
     printf "${GREEN}%s${NC}\n" "3. Cai dat Redis cache"
     printf "${GREEN}%s${NC}\n" "4. Go bo Redis Cache"
     printf "${GREEN}%s${NC}\n" "======================"
-    read -r -p " Nhap vao lua chon cua ban [0 = Thoat] " CHOICE
+    read -r -p " Nhap vao lua chon cua ban [0 = Thoat] " CHOICE || exit 0
 
     if [ -z "${CHOICE}" ]; then
         CHOICE=1

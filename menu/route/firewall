@@ -32,7 +32,7 @@ do
     printf "${GREEN}%s${NC}\n" "11. Quan ly Whitelist IP (Fail2ban / Nginx Proxy / UFW)"
     #printf "${GREEN}%s${NC}\n" "8. Block country"
     printf "%s ============================%s\n" "${GREEN}" "${NC}"
-    read -r -p " ${SELECT_OPTION} " CHOICE
+    read -r -p " ${SELECT_OPTION} " CHOICE || exit 0
     if [ -z "${CHOICE}" ]
     then
         CHOICE=1
@@ -40,7 +40,7 @@ do
     fi
     case ${CHOICE} in
         1) clear;
-            read -r -p "${lang_input_port}: " port
+            read -r -p "${lang_input_port}: " port || exit 0
             if [[ ${port} =~ ^-?[0-9]+$ ]]; then
                 ufw allow "${port}"/tcp
                 systemctl restart ufw
@@ -62,7 +62,7 @@ do
             menu_firewall
             ;;
         3)
-            read -r -p "${lang_enter_ip}: " ip
+            read -r -p "${lang_enter_ip}: " ip || exit 0
             if [[ -z "${ip}" || "${ip}" == "127.0.0.1" || "${ip}" == "::1" ]]; then
                 clear
                 printf "${RED}%s${NC}\n" "IP khong hop le hoac khong duoc phep block localhost."
@@ -79,7 +79,7 @@ do
             menu_firewall
             ;;
         4)
-            read -r -p "${lang_enter_ip}: " ip
+            read -r -p "${lang_enter_ip}: " ip || exit 0
             if [ -n "${ip}" ]; then
                 # Go ban tren TAT CA cac jail (sshd, nginx-http-auth, nginx-botsearch, nginx-limit-req, recidive...)
                 fail2ban-client unban "${ip}" >/dev/null 2>&1 || true

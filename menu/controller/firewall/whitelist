@@ -346,7 +346,7 @@ while [ "${WL_CHOICE}" != "0" ]; do
     printf "${GREEN}%s${NC}\n" "3. Xoa IP / Dai LAN khoi Whitelist"
     printf "${GREEN}%s${NC}\n" "0. Quay lai menu Firewall"
     printf "%s=====================================================%s\n" "${GREEN}" "${NC}"
-    read -r -p " Nhap lua chon cua ban [0-3]: " WL_CHOICE
+    read -r -p " Nhap lua chon cua ban [0-3]: " WL_CHOICE || exit 0
     case "${WL_CHOICE}" in
         1) _show_whitelist; read -r -p "Nhan Enter de tiep tuc..." _ ;;
         2) _add_whitelist; echo; read -r -p "Nhan Enter de tiep tuc..." _ ;;

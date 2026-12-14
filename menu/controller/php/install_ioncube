@@ -16,7 +16,7 @@ source /var/hostvn/menu/helpers/function
 _confirm(){
     while true
     do
-        read -r -p "Ban co muon cai dat ionCube ? (y/n) " prompt_install_ioncube
+        read -r -p "Ban co muon cai dat ionCube ? (y/n) " prompt_install_ioncube || exit 0
         echo
         if [[ "${prompt_install_ioncube}" =~ ^([yY])$ || "${prompt_install_ioncube}" =~ ^([nN])$ ]];
         then

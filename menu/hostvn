@@ -18,6 +18,8 @@ source /var/hostvn/ipaddress
 # shellcheck source=/var/hostvn/menu/lang/*
 source /var/hostvn/menu/lang/"${lang}"
 
+trap 'exit 0' HUP TERM INT
+
 CHOICE=1
 
 printf "%s==================================================%s\n" "${GREEN}" "${NC}"
@@ -46,7 +48,7 @@ do
     printf "${GREEN}%s${NC}\n" "14. ${lang_manager_update_scripts}"
     printf "${GREEN}%s${NC}\n" "15. Change language"
     printf "${GREEN}%s${NC}\n" "=================================================="
-    read -r -p " Nhap vao lua chon cua ban [0 = Thoat] " CHOICE
+    read -r -p " Nhap vao lua chon cua ban [0 = Thoat] " CHOICE || exit 0
     if [ -z "${CHOICE}" ]
     then
         CHOICE=1

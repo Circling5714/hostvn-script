@@ -22,7 +22,7 @@ _set_var() {
 
 _backup_confirm() {
     while true; do
-        read -r -p "Ban co muon backup du lieu truoc khi toi uu khong? (y/n) " prompt_backup
+        read -r -p "Ban co muon backup du lieu truoc khi toi uu khong? (y/n) " prompt_backup || exit 0
         echo
         if [[ "${prompt_backup}" =~ ^([yY])$ || "${prompt_backup}" =~ ^([nN])$ ]]; then
             break

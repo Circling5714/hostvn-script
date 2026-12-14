@@ -15,7 +15,7 @@ source /var/hostvn/menu/helpers/function
 
 _confirm_delete_backup() {
     while true; do
-        read -r -p "Ban muon xoa backup ? (y/n) " prompt_delete
+        read -r -p "Ban muon xoa backup ? (y/n) " prompt_delete || exit 0
         echo
         if [[ "${prompt_delete}" =~ ^([yY])$ || "${prompt_delete}" =~ ^([nN])$ ]]; then
             break
