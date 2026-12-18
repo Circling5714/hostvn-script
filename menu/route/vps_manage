@@ -87,11 +87,33 @@ while [ "${CHOICE}" != "0" ]; do
 #        ;;
     9)
         clear
-        if apt-get update -y && \
+        vps_my_cnf_bak=""
+        if [ -f /etc/mysql/my.cnf ] && [ ! -L /etc/mysql/my.cnf ]; then
+            vps_my_cnf_bak=$(mktemp /tmp/hostvn_my_cnf.XXXXXX)
+            cp -a /etc/mysql/my.cnf "${vps_my_cnf_bak}"
+        fi
+        vps_upg_rc=0
+        apt-get update -y || vps_upg_rc=$?
+        if [ "${vps_upg_rc}" -eq 0 ]; then
             DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
                 -o Dpkg::Options::="--force-confdef" \
                 -o Dpkg::Options::="--force-confold" \
-                upgrade -y && \
+                upgrade -y || vps_upg_rc=$?
+        fi
+        # Neu mariadb-common ghi de file thuong /etc/mysql/my.cnf bang symlink, khoi phuc lai truoc khi restart
+        if [ -n "${vps_my_cnf_bak}" ] && [ -f "${vps_my_cnf_bak}" ] && [ -L /etc/mysql/my.cnf ]; then
+            rm -f /etc/mysql/my.cnf
+            cp -a "${vps_my_cnf_bak}" /etc/mysql/my.cnf
+            if [ "${vps_upg_rc}" -ne 0 ]; then
+                vps_upg_rc=0
+                DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a dpkg --configure -a || vps_upg_rc=$?
+            fi
+            if systemctl cat mariadb.service >/dev/null 2>&1; then
+                systemctl restart mariadb 2>/dev/null || vps_upg_rc=1
+            fi
+        fi
+        [ -n "${vps_my_cnf_bak}" ] && rm -f "${vps_my_cnf_bak}"
+        if [ "${vps_upg_rc}" -eq 0 ] && \
             DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get autoremove -y; then
             clear
             printf "%s\n" "${GREEN}Update VPS successfully.${NC}"
