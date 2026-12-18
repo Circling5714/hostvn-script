@@ -67,16 +67,25 @@ _safe_reload_php() {
     return "${rc}"
 }
 
-_safe_restart_mariadb() {
-    if command -v mariadbd >/dev/null 2>&1; then
-        if ! mariadbd --validate-config >/dev/null 2>&1; then
-            echo "ERROR: Cau hinh MariaDB (/etc/mysql/my.cnf) khong hop le. Dang tu dong rollback..."
-            mariadbd --validate-config || true
-            [ -f "${BAK_DIR}/my.cnf" ] && cp -a "${BAK_DIR}/my.cnf" /etc/mysql/my.cnf
-            return 1
-        fi
+_validate_mariadb_config() {
+    local bin
+    bin=$(command -v mariadbd 2>/dev/null || command -v mysqld 2>/dev/null || true)
+    [ -n "${bin}" ] || return 0
+    if "${bin}" --no-defaults --help --verbose 2>/dev/null | grep -q -- '--validate-config'; then
+        "${bin}" --user=mysql --validate-config
+    else
+        "${bin}" --user=mysql --verbose --help >/dev/null
     fi
-    if ! systemctl restart mariadb 2>/dev/null; then
+}
+
+_safe_restart_mariadb() {
+    if ! _validate_mariadb_config >/dev/null 2>&1; then
+        echo "ERROR: Cau hinh MariaDB (/etc/mysql/my.cnf) khong hop le. Dang tu dong rollback..."
+        _validate_mariadb_config || true
+        [ -f "${BAK_DIR}/my.cnf" ] && cp -a "${BAK_DIR}/my.cnf" /etc/mysql/my.cnf
+        return 1
+    fi
+    if ! systemctl restart mariadb 2>/dev/null || ! systemctl is-active --quiet mariadb; then
         echo "ERROR: Khoi dong lai MariaDB that bai. Dang tu dong rollback /etc/mysql/my.cnf..."
         [ -f "${BAK_DIR}/my.cnf" ] && cp -a "${BAK_DIR}/my.cnf" /etc/mysql/my.cnf
         systemctl restart mariadb 2>/dev/null || true
@@ -1158,6 +1167,12 @@ if [ -f "/etc/mysql/my.cnf" ]; then
     if grep -qE '^[[:space:]]*bind-address[[:space:]]*=' /etc/mysql/my.cnf 2>/dev/null; then
         db_bind_line=$(grep -m1 -E '^[[:space:]]*bind-address[[:space:]]*=' /etc/mysql/my.cnf)
     fi
+    db_native_aio_line=""
+    if grep -qE '^[[:space:]]*innodb_use_native_aio[[:space:]]*=' /etc/mysql/my.cnf 2>/dev/null; then
+        db_native_aio_line=$(grep -m1 -E '^[[:space:]]*innodb_use_native_aio[[:space:]]*=' /etc/mysql/my.cnf)
+    elif command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container >/dev/null 2>&1; then
+        db_native_aio_line="innodb_use_native_aio = 0"
+    fi
     cat >"/etc/mysql/my.cnf" <<EOmy_cnf
 [client]
 port = 3306
@@ -1332,6 +1347,9 @@ innodb_online_alter_log_max_size=128M
 query_cache_strip_comments=0
 log_slow_filter =admin,filesort,filesort_on_disk,full_join,full_scan,query_cache,query_cache_miss,tmp_table,tmp_table_on_disk
 EOmy_cnf
+    if [ -n "${db_native_aio_line}" ]; then
+        sed -i "/# innodb settings/a ${db_native_aio_line}" /etc/mysql/my.cnf
+    fi
     _safe_restart_mariadb || UPDATE_FAILED=1
     fi
 fi

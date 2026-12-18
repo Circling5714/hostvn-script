@@ -87,11 +87,17 @@ while [ "${CHOICE}" != "0" ]; do
 #        ;;
     9)
         clear
-        apt update -y
-        apt upgrade -y
-        apt autoremove -y
-        clear
-        printf "%s\n" "${GREEN}Update VPS successfully.${NC}"
+        if apt-get update -y && \
+            DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+                -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                upgrade -y && \
+            DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get autoremove -y; then
+            clear
+            printf "%s\n" "${GREEN}Update VPS successfully.${NC}"
+        else
+            printf "%s\n" "${RED}Update VPS failed. Vui long kiem tra lai apt log.${NC}"
+        fi
         menu_vps_manage
         ;;
     10)
