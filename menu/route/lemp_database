@@ -12,11 +12,10 @@
 
 CHOICE=1
 
-printf "%s==========================%s\n" "${GREEN}" "${NC}"
-printf "%s    Database - MariaDB    %s\n" "${GREEN}" "${NC}"
-printf "%s==========================%s\n" "${GREEN}" "${NC}"
-
 while [ "${CHOICE}" != "0" ]; do
+    printf "%s==========================%s\n" "${GREEN}" "${NC}"
+    printf "%s    Database - MariaDB    %s\n" "${GREEN}" "${NC}"
+    printf "%s==========================%s\n" "${GREEN}" "${NC}"
     printf "${GREEN}%s${NC}\n" "1. List Database"
     printf "${GREEN}%s${NC}\n" "2. Create Database"
     printf "${GREEN}%s${NC}\n" "3. Change password Mysql User"
@@ -54,7 +53,7 @@ while [ "${CHOICE}" != "0" ]; do
         systemctl restart mariadb
         clear
         printf "${GREEN}%s${NC}\n" "${lang_restart_mariadb_success}."
-        lemp_database
+        echo
         ;;
     6)
         clear
@@ -67,6 +66,7 @@ while [ "${CHOICE}" != "0" ]; do
     8)
         clear
         lemp_upgrade_mariadb
+        echo
         ;;
     0)
         clear
