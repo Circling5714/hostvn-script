@@ -1163,71 +1163,82 @@ _mdb_main() {
 
     # Che do menu tuong tac
     local menu_choice=""
-    printf "%s========================================%s\n" "${GREEN}" "${NC}"
-    printf "%s    Upgrade / Rollback MariaDB (Safe)   %s\n" "${GREEN}" "${NC}"
-    printf "%s========================================%s\n" "${GREEN}" "${NC}"
-    printf "%s1. Nang cap MariaDB (Co backup DB 2 lop + Auto-rollback) [Khuyen dung]%s\n" "${GREEN}" "${NC}"
-    printf "%s2. Nang cap MariaDB (KHONG backup DB - Chi dung khi da co Proxmox/VM snapshot)%s\n" "${GREEN}" "${NC}"
-    printf "%s3. Kiem tra truoc khi nang cap (Dry-run)%s\n" "${GREEN}" "${NC}"
-    printf "%s4. Rollback MariaDB tu ban backup%s\n" "${GREEN}" "${NC}"
-    printf "%s========================================%s\n" "${GREEN}" "${NC}"
-    read -r -p " ${SELECT_OPTION} " menu_choice || return 0
-
-    case "${menu_choice}" in
-    1)
+    while true; do
         MDB_NO_DB_BACKUP=0
-        _mdb_preflight || return 1
-        if [ "${MDB_REPO_MATCHES}" -eq 1 ] && [ "${MDB_OLD_PKG_VER}" = "${MDB_CANDIDATE_VER}" ]; then
-            _mdb_log_info "MariaDB da o phien ban moi nhat (${MDB_OLD_VERSION} / ${MDB_OLD_PKG_VER})."
+        confirm=""
+        printf "%s========================================%s\n" "${GREEN}" "${NC}"
+        printf "%s    Upgrade / Rollback MariaDB (Safe)   %s\n" "${GREEN}" "${NC}"
+        printf "%s========================================%s\n" "${GREEN}" "${NC}"
+        printf "%s1. Nang cap MariaDB (Co backup DB 2 lop + Auto-rollback) [Khuyen dung]%s\n" "${GREEN}" "${NC}"
+        printf "%s2. Nang cap MariaDB (KHONG backup DB - Chi dung khi da co Proxmox/VM snapshot)%s\n" "${GREEN}" "${NC}"
+        printf "%s3. Kiem tra truoc khi nang cap (Dry-run)%s\n" "${GREEN}" "${NC}"
+        printf "%s4. Rollback MariaDB tu ban backup%s\n" "${GREEN}" "${NC}"
+        printf "%s0. Quay lai menu Database%s\n" "${GREEN}" "${NC}"
+        printf "%s========================================%s\n" "${GREEN}" "${NC}"
+        read -r -p " ${SELECT_OPTION} " menu_choice || return 0
+
+        case "${menu_choice}" in
+        "")
+            continue
+            ;;
+        0)
+            clear
             return 0
-        fi
-        read -r -p "Xac nhan tien hanh backup va nang cap MariaDB? (y/n): " confirm || return 0
-        if [[ "${confirm}" =~ ^[yY]$ ]]; then
-            _mdb_do_upgrade
-            return $?
-        fi
-        _mdb_log_info "Da huy nang cap."
-        return 0
-        ;;
-    2)
-        MDB_NO_DB_BACKUP=1
-        _mdb_preflight || return 1
-        if [ "${MDB_REPO_MATCHES}" -eq 1 ] && [ "${MDB_OLD_PKG_VER}" = "${MDB_CANDIDATE_VER}" ]; then
-            _mdb_log_info "MariaDB da o phien ban moi nhat (${MDB_OLD_VERSION} / ${MDB_OLD_PKG_VER})."
-            return 0
-        fi
-        printf "%s[CANH BAO] Che do KHONG backup database (--no-db-backup):%s\n" "${RED}" "${NC}"
-        printf "  - Script chi sao luu /etc/mysql, apt sources va metadata goi (khong dump SQL, khong copy /var/lib/mysql).\n"
-        if [ "${MDB_OLD_SERIES}" != "${MDB_TARGET_SERIES}" ]; then
-            printf "%s  - NANG CAP MAJOR (%s -> %s): KHONG THE tu dong rollback /var/lib/mysql neu xay ra loi!%s\n" "${RED}" "${MDB_OLD_SERIES}" "${MDB_TARGET_SERIES}" "${NC}"
-            printf "%s  - Ban BAT BUOC phai da co snapshot Proxmox/VM/VPS truoc khi tiep tuc de revert khi can.%s\n" "${RED}" "${NC}"
-        else
-            printf "  - Hay dam bao ban da co snapshot Proxmox/VM/VPS truoc khi tiep tuc.\n"
-        fi
-        read -r -p "Nhap chinh xac 'YES' de xac nhan nang cap KHONG backup DB: " confirm || return 0
-        if [ "${confirm}" = "YES" ]; then
-            _mdb_do_upgrade
-            return $?
-        fi
-        _mdb_log_info "Da huy nang cap."
-        return 0
-        ;;
-    3)
-        _mdb_preflight
-        return $?
-        ;;
-    4)
-        _mdb_interactive_rollback
-        return $?
-        ;;
-    0|"")
-        return 0
-        ;;
-    *)
-        printf "%s\n" "${RED}${WRONG_OPTION}${NC}"
-        return 1
-        ;;
-    esac
+            ;;
+        1)
+            MDB_NO_DB_BACKUP=0
+            if _mdb_preflight; then
+                if [ "${MDB_REPO_MATCHES}" -eq 1 ] && [ "${MDB_OLD_PKG_VER}" = "${MDB_CANDIDATE_VER}" ]; then
+                    _mdb_log_info "MariaDB da o phien ban moi nhat (${MDB_OLD_VERSION} / ${MDB_OLD_PKG_VER})."
+                else
+                    read -r -p "Xac nhan tien hanh backup va nang cap MariaDB? (y/n) [0 = Huy]: " confirm || return 0
+                    if [[ "${confirm}" =~ ^[yY]$ ]]; then
+                        _mdb_do_upgrade || true
+                    else
+                        _mdb_log_info "Da huy nang cap."
+                    fi
+                fi
+            fi
+            echo
+            ;;
+        2)
+            MDB_NO_DB_BACKUP=1
+            if _mdb_preflight; then
+                if [ "${MDB_REPO_MATCHES}" -eq 1 ] && [ "${MDB_OLD_PKG_VER}" = "${MDB_CANDIDATE_VER}" ]; then
+                    _mdb_log_info "MariaDB da o phien ban moi nhat (${MDB_OLD_VERSION} / ${MDB_OLD_PKG_VER})."
+                else
+                    printf "%s[CANH BAO] Che do KHONG backup database (--no-db-backup):%s\n" "${RED}" "${NC}"
+                    printf "  - Script chi sao luu /etc/mysql, apt sources va metadata goi (khong dump SQL, khong copy /var/lib/mysql).\n"
+                    if [ "${MDB_OLD_SERIES}" != "${MDB_TARGET_SERIES}" ]; then
+                        printf "%s  - NANG CAP MAJOR (%s -> %s): KHONG THE tu dong rollback /var/lib/mysql neu xay ra loi!%s\n" "${RED}" "${MDB_OLD_SERIES}" "${MDB_TARGET_SERIES}" "${NC}"
+                        printf "%s  - Ban BAT BUOC phai da co snapshot Proxmox/VM/VPS truoc khi tiep tuc de revert khi can.%s\n" "${RED}" "${NC}"
+                    else
+                        printf "  - Hay dam bao ban da co snapshot Proxmox/VM/VPS truoc khi tiep tuc.\n"
+                    fi
+                    read -r -p "Nhap chinh xac 'YES' de xac nhan nang cap KHONG backup DB [0 = Huy]: " confirm || return 0
+                    if [ "${confirm}" = "YES" ]; then
+                        _mdb_do_upgrade || true
+                    else
+                        _mdb_log_info "Da huy nang cap."
+                    fi
+                fi
+            fi
+            echo
+            ;;
+        3)
+            _mdb_preflight || true
+            echo
+            ;;
+        4)
+            _mdb_interactive_rollback || true
+            echo
+            ;;
+        *)
+            printf "%s\n" "${RED}${WRONG_OPTION}${NC}"
+            echo
+            ;;
+        esac
+    done
 }
 
 if [ "${MARIADB_UPG_SOURCED}" -eq 0 ]; then
