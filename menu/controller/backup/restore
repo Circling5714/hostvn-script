@@ -41,7 +41,7 @@ _select_backup_location() {
             ;;
         *) printf "${RED}%s${NC}\n" "Lua chon cua ban khong chinh xac. Vui long chon lai. $REPLY" ;;
         esac
-    done
+    done || exit 0
 }
 
 _selection_restore_type() {
@@ -69,122 +69,186 @@ _selection_restore_type() {
             ;;
         *) printf "${RED}%s${NC}\n" "Lua chon cua ban khong chinh xac. Vui long chon lai. $REPLY" ;;
         esac
-    done
-}
-
-_create_drive_connect() {
-    clear
-    printf "%s\n" "${RED}Ban chua cau hinh ket noi voi Google Drive.${NC}"
-    prompt_connect_drive="n"
-    echo "Ban co muon cau hinh ket noi voi Google Drive khong ?"
-    PS3='Nhap lua chon cua ban (1-2): '
-    options=("Yes" "No")
-    select opt in "${options[@]}"; do
-        case $opt in
-        "Yes")
-            prompt_connect_drive="y"
-            break
-            ;;
-        "No")
-            prompt_connect_drive="n"
-            break
-            ;;
-        *) printf "%s\n" "${RED}Ban nhap sai, vui long nhap lai.${NC}" ;;
-        esac
-    done
-
-    if [[ "${prompt_connect_drive}" =~ ^([yY])$ ]]; then
-        while true; do
-            echo "Ten ket noi khong chua ky tu dac biet va dai 5 ky tu tro len."
-            read -r -p "Nhap vao ten ket noi muon tao (Viet lien, khong dau) [0 = Thoat]: " remote_name || exit 0
-            echo
-            if validate_user "${remote_name}" || [ "${remote_name}" == "0" ]; then
-                break
-            else
-                printf "%s\n" "${RED}Ten ket noi khong dung dinh dan. Vui long nhap lai.${NC}"
-            fi
-        done
-
-        if [ "${remote_name}" == "0" ]; then
-            clear
-            printf "%s\n" "${RED}Huy hanh dong.${NC}"
-        else
-            source /var/hostvn/menu/controller/backup/connect_google_drive
-            clear
-            _run
-        fi
-    else
-        clear
-        printf "${RED}%s${NC}\n" "Huy thao tac."
-    fi
-}
-
-_conditions() {
-    if ! check_backup_exists "${date}" "${domain}"; then
-        ALERT="Ten mien nay khong co backup."
-    fi
-
-    if ! check_backup_empty "${date}" "${domain}"; then
-        ALERT="Ten mien nay khong co backup."
-    fi
-
-    if [[ "${type}" == "source" || "${type}" == "full" ]]; then
-        if [ ! -f "/home/backup/${date}/${domain}/${domain}.tar.gz" ]; then
-            ALERT="Ten mien nay khong co backup ma nguon."
-        fi
-    fi
-
-    if [[ "${type}" == "full" ]]; then
-        if [[ ! -f "/home/backup/${date}/${domain}/${db_name}.sql.gz" && ! -f "/home/backup/${date}/${domain}/${db_name}.sql" ]]; then
-            ALERT="Ten mien nay khong co backup database."
-        fi
-    fi
+    done || exit 0
 }
 
 _sql_list() {
-    sql_files=()
-    for entry in *.{sql,sql.gz}; do
-        if [ -f "${entry}" ]; then
-            sql_files+=("${entry}")
+    sql=""
+    local -a sql_files=()
+    local entry base
+    for entry in "${src_dir}"/*.sql "${src_dir}"/*.sql.gz; do
+        if [[ -f "${entry}" && -s "${entry}" ]]; then
+            base=$(basename "${entry}")
+            sql_files+=("${base}")
         fi
     done
 
-    echo "Chon file database muon khoi phuc"
+    if [[ ${#sql_files[@]} -eq 0 ]]; then
+        printf "%s\n" "${RED}Khong tim thay file database (.sql / .sql.gz) trong ${src_dir}.${NC}"
+        return 1
+    fi
+
+    echo "Chon file database muon khoi phuc:"
     PS3="Nhap vao lua chon cua ban [0 = Thoat]: "
+    local opt=""
     select opt in "${sql_files[@]}"; do
-        sql=$opt
-        break
-    done
+        if [[ "${REPLY}" == "0" ]]; then
+            sql=""
+            return 0
+        fi
+        if [[ -n "${opt}" && -f "${src_dir}/${opt}" ]]; then
+            sql="${opt}"
+            break
+        fi
+        printf "%s\n" "${RED}Lua chon khong hop le.${NC}"
+    done || exit 0
+    return 0
 }
 
-_import_database() {
-    if [[ ${sql} == *"sql.gz"* ]]; then
-        sql_file=$(echo "${sql}" | cut -f1 -d'.')
-        gzip -d "${sql}"
-        mysql -uadmin -p"${mysql_pwd}" "${db_name}" <  "${sql_file}".sql
-    else
-        mysql -uadmin -p"${mysql_pwd}" "${db_name}" < "${sql}"
+_precheck_restore() {
+    if [[ -z "${domain}" || ! "${domain}" =~ ^[a-zA-Z0-9.-]+$ || "${domain}" == *..* || "${domain}" == .* || "${domain}" == *. ]]; then
+        printf "%s\n" "${RED}Ten mien khong hop le: ${domain}.${NC}"
+        return 1
     fi
+    local conf_file="${USER_DIR}/.${domain}.conf"
+    if [[ ! -f "${conf_file}" ]]; then
+        printf "%s\n" "${RED}Khong tim thay file cau hinh website: ${conf_file}.${NC}"
+        return 1
+    fi
+
+    user=$(grep -w "username" "${conf_file}" 2>/dev/null | cut -f2 -d'=')
+    db_name=$(grep -w "db_name" "${conf_file}" 2>/dev/null | cut -f2 -d'=')
+
+    if [[ -z "${user}" || ! "${user}" =~ ^[a-zA-Z0-9._-]+$ || "${user}" == "." || "${user}" == ".." ]]; then
+        printf "%s\n" "${RED}Username trong cau hinh khong hop le hoac rong.${NC}"
+        return 1
+    fi
+
+    if [[ "${type}" == "full" || "${type}" == "database" ]]; then
+        if [[ -z "${db_name}" || ! "${db_name}" =~ ^[a-zA-Z0-9._-]+$ || "${db_name}" == "." || "${db_name}" == ".." ]]; then
+            printf "%s\n" "${RED}Ten database trong cau hinh khong hop le hoac rong.${NC}"
+            return 1
+        fi
+    fi
+
+    local pub_dir="/home/${user}/${domain}/public_html"
+    local locked=0
+    if grep -qx 'lockdown_status=yes' "${conf_file}" 2>/dev/null; then
+        locked=1
+    elif command -v lsattr >/dev/null 2>&1; then
+        local -a check_dirs=()
+        [[ -d "${pub_dir}" ]] && check_dirs+=("${pub_dir}")
+        [[ -d "${pub_dir}/wp-admin" ]] && check_dirs+=("${pub_dir}/wp-admin")
+        if [[ ${#check_dirs[@]} -gt 0 ]] && lsattr -d "${check_dirs[@]}" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+            locked=1
+        fi
+    fi
+
+    if [[ ${locked} -eq 1 ]]; then
+        printf "%s\n" "${RED}Website dang bat WordPress Lockdown (chattr +i). Vui long tat Lockdown (Menu WordPress > 9) truoc khi khoi phuc.${NC}"
+        return 1
+    fi
+    return 0
 }
 
-_decompress_source() {
-    if [[ ! -d "/home/${user}/${domain}/public_html" ]]; then
-        mkdir -p /home/"${user}"/"${domain}"/public_html
+_restore_source_safe() {
+    local tar_file="${src_dir}/${domain}.tar.gz"
+    if [[ ! -f "${tar_file}" || ! -s "${tar_file}" ]]; then
+        printf "%s\n" "${RED}Khong tim thay file backup ma nguon hoac file rong: ${tar_file}.${NC}"
+        return 1
     fi
-    _cd_dir /home/backup/"${date}"/"${domain}"
-    rm -rf /home/"${user}"/"${domain}"/public_html/*
-    tar xvzf /home/backup/"${date}"/"${domain}"/"${domain}".tar.gz -C /home/"${user}"/"${domain}"/
-    chmod 711 /home
-    chmod 755 /home/"${user}"
-    chmod 711 /home/"${user}"/"${domain}"
-    chmod 711 /home/"${user}"/"${domain}"/logs
-    chmod 755 /home/"${user}"/"${domain}"/public_html
-    find /home/"${user}"/"${domain}"/public_html/ -type d -print0 | xargs -I {} -0 chmod 0755 {}
-    find /home/"${user}"/"${domain}"/public_html/ -type f -print0 | xargs -I {} -0 chmod 0644 {}
-    chown root:root /home/"${user}"
-    chown -R "${user}":"${user}" /home/"${user}"/"${domain}"
-    chown -R "${user}":"${user}" /home/"${user}"/tmp
-    chown -R "${user}":"${user}" /home/"${user}"/php
+
+    local tar_list
+    if ! tar_list=$(tar -tzf "${tar_file}" 2>/dev/null) || ! printf '%s\n' "${tar_list}" | grep -qE '^(\./)?public_html(/|$)'; then
+        printf "%s\n" "${RED}File backup ma nguon khong hop le hoac khong chua thu muc public_html/: ${tar_file}.${NC}"
+        return 1
+    fi
+
+    local site_root="/home/${user}/${domain}"
+    if ! mkdir -p "${site_root}"; then
+        printf "%s\n" "${RED}Khong the tao thu muc ${site_root}.${NC}"
+        return 1
+    fi
+
+    local stage
+    if ! stage=$(mktemp -d "${site_root}/.restore_stage.XXXXXX"); then
+        printf "%s\n" "${RED}Khong the tao thu muc tam de giai nen ma nguon.${NC}"
+        return 1
+    fi
+
+    if ! tar -xzf "${tar_file}" -C "${stage}" || [[ ! -d "${stage}/public_html" ]]; then
+        rm -rf "${stage:?}"
+        printf "%s\n" "${RED}Giai nen ma nguon that bai hoac khong tim thay public_html sau khi giai nen.${NC}"
+        return 1
+    fi
+
+    local ts="${restore_ts:-$(date +%Y%m%d_%H%M%S)}"
+    local pre_backup=""
+    if [[ -d "${site_root}/public_html" ]]; then
+        pre_backup="${site_root}/public_html.pre_restore_${ts}"
+        if ! mv "${site_root}/public_html" "${pre_backup}"; then
+            rm -rf "${stage:?}"
+            printf "%s\n" "${RED}Khong the doi ten public_html hien tai sang ${pre_backup}. Huy khoi phuc.${NC}"
+            return 1
+        fi
+    fi
+
+    if ! mv "${stage}/public_html" "${site_root}/public_html"; then
+        if [[ -n "${pre_backup}" && -d "${pre_backup}" ]]; then
+            mv "${pre_backup}" "${site_root}/public_html" || true
+        fi
+        rm -rf "${stage:?}"
+        printf "%s\n" "${RED}Khong the dua public_html moi vao vi tri. Da hoan tac ve ban cu.${NC}"
+        return 1
+    fi
+
+    rm -rf "${stage:?}"
+
+    chmod 755 "${site_root}/public_html"
+    find "${site_root}/public_html" -type d -exec chmod 0755 {} +
+    find "${site_root}/public_html" -type f -exec chmod 0644 {} +
+    chown -R "${user}:${user}" "${site_root}/public_html"
+
+    if [[ -n "${pre_backup}" ]]; then
+        printf "%s\n" "${YELLOW}Ban public_html cu duoc giu lai tai: ${pre_backup}${NC}"
+    fi
+    return 0
+}
+
+_restore_db_safe() {
+    local sql_file="$1"
+    if [[ ! -f "${sql_file}" || ! -s "${sql_file}" ]]; then
+        printf "%s\n" "${RED}Khong tim thay file backup database hoac file rong: ${sql_file}.${NC}"
+        return 1
+    fi
+
+    local ts="${restore_ts:-$(date +%Y%m%d_%H%M%S)}"
+    local pre_dir="/home/backup/pre_restore/${domain}_${ts}"
+    if ! mkdir -p /home/backup /home/backup/pre_restore "${pre_dir}" \
+        || ! chmod 700 /home/backup /home/backup/pre_restore "${pre_dir}"; then
+        printf "%s\n" "${RED}Khong the tao thu muc sao luu DB truoc restore: ${pre_dir}.${NC}"
+        return 1
+    fi
+
+    printf "%s\n" "Dang sao luu database hien tai truoc khi khoi phuc..."
+    if ! _bk_backup_db "${db_name}" "${pre_dir}"; then
+        printf "%s\n" "${RED}Sao luu database truoc restore that bai. Huy khoi phuc de bao ve du lieu.${NC}"
+        return 1
+    fi
+
+    printf "%s\n" "Dang import database ${db_name}..."
+    if ! _bk_db_import "${db_name}" "${sql_file}"; then
+        printf "%s\n" "${RED}Import database that bai! Dang tu dong rollback tu ${pre_dir}/${db_name}.sql.gz...${NC}"
+        if _bk_db_import "${db_name}" "${pre_dir}/${db_name}.sql.gz"; then
+            printf "%s\n" "${YELLOW}Rollback database PASS (da khoi phuc lai database truoc khi restore).${NC}"
+        else
+            printf "%s\n" "${RED}Rollback database FAIL! Ban sao luu truoc restore duoc giu tai: ${pre_dir}/${db_name}.sql.gz${NC}"
+        fi
+        return 1
+    fi
+
+    printf "%s\n" "${YELLOW}Ban sao luu DB truoc restore duoc giu tai: ${pre_dir}/${db_name}.sql.gz${NC}"
+    return 0
 }
 
 # Duong dan goc chua backup tren remote.
@@ -255,7 +319,7 @@ _select_drive_backup_domain() {
     fi
 
     printf "%s\n" "Tim thay ${#all_domains[@]} ten mien."
-    read -r -p "Nhap tu khoa loc ten mien [Enter = hien tat ca]: " domain_filter
+    read -r -p "Nhap tu khoa loc ten mien [Enter = hien tat ca]: " domain_filter || exit 0
     domains=()
     if [ -n "${domain_filter}" ]; then
         mapfile -t domains < <(printf '%s\n' "${all_domains[@]}" | grep -iF -- "${domain_filter}")
@@ -271,7 +335,7 @@ _select_drive_backup_domain() {
     select domain in "${domains[@]}"; do
         domain=${domain}
         break
-    done
+    done || exit 0
 }
 
 _select_drive_backup_date() {
@@ -299,7 +363,7 @@ _select_drive_backup_date() {
         if [ "${use_index}" == "manual" ]; then
             printf "%s\n" "${RED}Khong doc duoc so muc luc tren remote '${remote}'.${NC}"
             printf "%s\n" "Ban co the nhap ngay thu cong (dinh dang YYYY-MM-DD) neu biet chinh xac."
-            read -r -p "Nhap ngay backup [Enter = thoat]: " manual_date
+            read -r -p "Nhap ngay backup [Enter = thoat]: " manual_date || exit 0
             [ -n "${manual_date}" ] && date="${manual_date}"
         else
             printf "%s\n" "${RED}Khong tim thay ban backup nao cua ten mien ${domain}.${NC}"
@@ -311,7 +375,7 @@ _select_drive_backup_date() {
     select date in "${dates[@]}"; do
         date=${date}
         break
-    done
+    done || exit 0
 
     if [ "${date}" == "${legacy_opt}" ]; then
         clear
@@ -328,12 +392,14 @@ _select_drive_backup_date() {
         select date in "${dates[@]}"; do
             date=${date}
             break
-        done
+        done || exit 0
     fi
 }
 
 # Dung chung cho Google Drive, S3 va OneDrive — luong chon: Ten mien -> Ngay backup.
 _google_drive_action() {
+    work_dir=""
+    src_dir=""
     if [ "${location}" == "onedrive" ]; then
         _set_remote_base
     else
@@ -342,39 +408,54 @@ _google_drive_action() {
     fi
     if [ -z "${remote}" ]; then
         ALERT="${RED}Ban da chon huy khoi phuc du lieu.${NC}"
-        return
+        return 1
     fi
 
     _select_drive_backup_domain
     if [[ -z "${domain}" || "${domain}" == "0" ]]; then
         ALERT="${RED}Ban da chon huy khoi phuc du lieu.${NC}"
-        return
+        return 1
+    fi
+    if [[ ! "${domain}" =~ ^[a-zA-Z0-9.-]+$ || "${domain}" == *..* || "${domain}" == .* || "${domain}" == *. ]]; then
+        ALERT="${RED}Ten mien khong hop le: ${domain}.${NC}"
+        return 1
     fi
 
     _select_drive_backup_date
     if [[ -z "${date}" || "${date}" == "0" ]]; then
         ALERT="${RED}Ban da chon huy khoi phuc du lieu.${NC}"
-        return
+        return 1
+    fi
+    if ! valid_backup_date "${date}"; then
+        ALERT="${RED}Ngay backup khong hop le: ${date}.${NC}"
+        return 1
     fi
 
-    if [ -d "/home/backup/${date}/${domain}" ]; then
-        rm -rf /home/backup/"${date}"/"${domain}"
+    if ! mkdir -p /home/backup || ! chmod 700 /home/backup; then
+        ALERT="${RED}Khong the tao thu muc /home/backup.${NC}"
+        return 1
+    fi
+    if ! work_dir=$(mktemp -d /home/backup/.restore_tmp.XXXXXX) || ! chmod 700 "${work_dir}"; then
+        ALERT="${RED}Khong the tao thu muc tam de tai backup.${NC}"
+        return 1
     fi
 
-    mkdir -p /home/backup/"${date}"/"${domain}"
-    user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" 2>/dev/null | cut -f2 -d'=')
-    db_name=$(grep -w "db_name" "${USER_DIR}/.${domain}.conf" 2>/dev/null | cut -f2 -d'=')
-    clear
     printf "%s\n" "Dang download du lieu (${domain} - ${date}). Vui long doi..."
     if [ "${use_index}" == "no" ]; then
+        local rclone_rc=0
         if [ "${backup_layout}" == "legacy" ]; then
-            rclone copy "${remote}:${remote_base}/${date}/${domain}" /home/backup/"${date}"/"${domain}" --bwlimit 30M
+            rclone copy "${remote}:${remote_base}/${date}/${domain}" "${work_dir}" --bwlimit 30M || rclone_rc=$?
         else
-            rclone copy "${remote}:${remote_base}/${domain}/${date}" /home/backup/"${date}"/"${domain}" --bwlimit 30M
+            rclone copy "${remote}:${remote_base}/${domain}/${date}" "${work_dir}" --bwlimit 30M || rclone_rc=$?
+        fi
+        if [[ ${rclone_rc} -ne 0 ]]; then
+            ALERT="${RED}Tai du lieu tu ${remote} that bai (rclone exit ${rclone_rc}).${NC}"
+            return 1
         fi
     else
         # Remote khong liet ke duoc -> goi copyto cho TUNG file theo duong dan chinh xac.
         # Thu cau truc moi (<domain>/<ngay>) truoc, khong co thi fallback cau truc cu (<ngay>/<domain>).
+        local bk_files db_guess bf
         bk_files=$(backup_index_files "${remote}" "${date}" "${domain}")
         if [ -z "${bk_files}" ]; then
             db_guess=$(grep -w "db_name" "${USER_DIR}/.${domain}.conf" 2>/dev/null | cut -f2 -d'=')
@@ -386,152 +467,133 @@ ${db_guess}.sql.gz"
             [ -z "${bf}" ] && continue
             printf "  tai %s ... " "${bf}"
             if rclone copyto "${remote}:${remote_base}/${domain}/${date}/${bf}" \
-                    "/home/backup/${date}/${domain}/${bf}" --bwlimit 30M >/dev/null 2>&1 \
+                    "${work_dir}/${bf}" --bwlimit 30M >/dev/null 2>&1 \
                || rclone copyto "${remote}:${remote_base}/${date}/${domain}/${bf}" \
-                    "/home/backup/${date}/${domain}/${bf}" --bwlimit 30M >/dev/null 2>&1; then
+                    "${work_dir}/${bf}" --bwlimit 30M >/dev/null 2>&1; then
                 echo "xong"
             else
                 echo "khong co / loi"
             fi
         done <<< "${bk_files}"
     fi
+
+    if [[ -z "$(ls -A "${work_dir}" 2>/dev/null)" ]]; then
+        ALERT="${RED}Khong tai duoc file backup nao tu ${remote}.${NC}"
+        return 1
+    fi
+
+    src_dir="${work_dir}"
+    return 0
+}
+
+_prepare_restore_source() {
+    ALERT=""
+    src_dir=""
+    work_dir=""
+
+    if [ "${location}" == "local" ]; then
+        if ! _select_local_backup_by_domain; then
+            return 1
+        fi
+        if [[ -z "${date}" || -z "${domain}" ]]; then
+            printf "%s\n" "${RED}Ban da chon huy thao tac.${NC}"
+            return 1
+        fi
+        src_dir="/home/backup/${date}/${domain}"
+    else
+        if ! _google_drive_action; then
+            [[ -n "${ALERT}" ]] && printf "%s\n" "${ALERT}"
+            return 1
+        fi
+    fi
+
+    if ! _precheck_restore; then
+        return 1
+    fi
+    return 0
+}
+
+_finish_restore() {
+    local rc="$1"
+    if [[ ${rc} -eq 0 ]]; then
+        if [[ -n "${work_dir}" && -d "${work_dir}" ]]; then
+            rm -rf "${work_dir:?}"
+        fi
+        if ! _restart_php_fpm; then
+            printf "%s\n" "${RED}Canh bao: Khoi dong lai PHP-FPM that bai. Vui long kiem tra dich vu PHP-FPM.${NC}"
+        fi
+        printf "%s\n" "${GREEN}Khoi phuc du lieu thanh cong.${NC}"
+        return 0
+    else
+        if [[ -n "${work_dir}" && -d "${work_dir}" ]]; then
+            printf "%s\n" "${YELLOW}Thu muc tam chua file tai ve duoc giu tai: ${work_dir}${NC}"
+        fi
+        printf "%s\n" "${RED}Khoi phuc du lieu that bai.${NC}"
+        return 1
+    fi
 }
 
 _restore_source() {
-    if [ "${location}" == "local" ]; then
-        _list_backup
-        if [[ -z "${date}" || -z "${domain}" ]]; then
-            clear
-            printf "%s\n" "${RED}Ban da chon huy thao tac${NC}"
-        else
-            user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-            db_name=$(grep -w "db_name" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-            _conditions
-            if [ ! -f "/home/backup/${date}/${domain}/${domain}.tar.gz" ]; then
-                ALERT="Ten mien nay khong co backup."
-            fi
-
-            if [ -z "${ALERT}" ]; then
-                clear
-                printf "%s\n" "Dang khoi phuc du lieu. Vui long doi cho toi khi qua trinh hoan tat..."
-                _decompress_source
-                clear
-                printf "%s\n" "${GREEN}Khoi phuc du lieu thanh cong.${NC}"
-            else
-                clear
-                printf "${RED}%s${NC}\n" "${ALERT}"
-            fi
-        fi
+    if ! _prepare_restore_source; then
+        [[ -n "${work_dir}" && -d "${work_dir}" ]] && printf "%s\n" "${YELLOW}Thu muc tam chua file tai ve duoc giu tai: ${work_dir}${NC}"
+        return 1
+    fi
+    printf "%s\n" "Dang khoi phuc ma nguon. Vui long doi cho toi khi qua trinh hoan tat..."
+    if _restore_source_safe; then
+        _finish_restore 0
     else
-        _google_drive_action
-        _conditions
-        if [ -z "${ALERT}" ]; then
-            _decompress_source
-            rm -rf /home/backup/"${date}"/"${domain}"
-            clear
-            printf "%s\n" "${GREEN}Khoi phuc du lieu thanh cong.${NC}"
-        else
-            clear
-            printf "${RED}%s${NC}\n" "${ALERT}"
-        fi
+        _finish_restore 1
     fi
 }
 
 _restore_database() {
-    if [ "${location}" == "local" ]; then
-        _list_backup
-        if [[ -z "${date}" || -z "${domain}" ]]; then
-            clear
-            printf "%s\n" "${RED}Ban da chon huy thao tac${NC}"
-        else
-            user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-            db_name=$(grep -w "db_name" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-            _conditions
-
-            if [ -z "${ALERT}" ]; then
-                _cd_dir /home/backup/"${date}"/"${domain}"
-                _sql_list
-                if [ -z "${sql}" ]; then
-                    clear
-                    printf "%s\n" "${RED}Ten mien nay khong co backup.${NC}"
-                else
-                    clear
-                    printf "%s\n" "Dang khoi phuc du lieu. Vui long doi cho toi khi qua trinh hoan tat..."
-                    _import_database
-                    clear
-                    printf "%s\n" "${GREEN}Khoi phuc du lieu thanh cong.${NC}"
-                fi
-            else
-                clear
-                printf "${RED}%s${NC}\n" "${ALERT}"
-            fi
-        fi
+    if ! _prepare_restore_source; then
+        [[ -n "${work_dir}" && -d "${work_dir}" ]] && printf "%s\n" "${YELLOW}Thu muc tam chua file tai ve duoc giu tai: ${work_dir}${NC}"
+        return 1
+    fi
+    if ! _sql_list; then
+        _finish_restore 1
+        return 1
+    fi
+    if [[ -z "${sql}" ]]; then
+        [[ -n "${work_dir}" && -d "${work_dir}" ]] && rm -rf "${work_dir:?}"
+        printf "%s\n" "${RED}Ban da chon huy khoi phuc du lieu.${NC}"
+        return 0
+    fi
+    if _restore_db_safe "${src_dir}/${sql}"; then
+        _finish_restore 0
     else
-        _google_drive_action
-        _conditions
-
-        if [ -z "${ALERT}" ]; then
-            clear
-            _cd_dir /home/backup/"${date}"/"${domain}"
-            _sql_list
-            if [ -z "${sql}" ]; then
-                clear
-                printf "%s\n" "${RED}Ban da chon huy khoi phuc du lieu.${NC}"
-            else
-                _import_database
-                rm -rf /home/backup/"${date}"/"${domain}"
-                clear
-                printf "%s\n" "${GREEN}Khoi phuc du lieu thanh cong.${NC}"
-            fi
-        else
-            clear
-            printf "%s\n" "${ALERT}"
-        fi
+        _finish_restore 1
     fi
 }
 
 _restore_full() {
-    clear
-    if [ "${location}" == "local" ]; then
-        _list_backup
-        if [[ -z "${date}" || -z "${domain}" ]]; then
-            clear
-            printf "%s\n" "${RED}Ban da chon huy thao tac${NC}"
-        else
-            user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-            db_name=$(grep -w "db_name" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-            _conditions
-
-            if [ -z "${ALERT}" ]; then
-                clear
-                printf "%s\n" "Dang khoi phuc du lieu. Vui long doi cho toi khi qua trinh hoan tat..."
-                _decompress_source
-                _cd_dir /home/backup/"${date}"/"${domain}"
-                gzip -d "${db_name}".sql.gz
-                mysql -uadmin -p"${mysql_pwd}" "${db_name}" <"${db_name}".sql
-                gzip -9 "${db_name}".sql
-                clear
-                printf "%s\n" "${GREEN}Khoi phuc du lieu thanh cong.${NC}"
-            else
-                clear
-                printf "${RED}%s${NC}\n" "${ALERT}"
-            fi
-        fi
-    else
-        _google_drive_action
-        _conditions
-        if [ -z "${ALERT}" ]; then
-            _decompress_source
-            _cd_dir /home/backup/"${date}"/"${domain}"
-            gzip -d "${db_name}".sql.gz
-            mysql -uadmin -p"${mysql_pwd}" "${db_name}" <"${db_name}".sql
-            rm -rf /home/backup/"${date}"/"${domain}"
-            printf "%s\n" "${GREEN}Khoi phuc du lieu thanh cong.${NC}"
-        else
-            clear
-            printf "${RED}%s${NC}\n" "${ALERT}"
-        fi
+    if ! _prepare_restore_source; then
+        [[ -n "${work_dir}" && -d "${work_dir}" ]] && printf "%s\n" "${YELLOW}Thu muc tam chua file tai ve duoc giu tai: ${work_dir}${NC}"
+        return 1
     fi
+
+    local db_file=""
+    if [[ -f "${src_dir}/${db_name}.sql.gz" && -s "${src_dir}/${db_name}.sql.gz" ]]; then
+        db_file="${src_dir}/${db_name}.sql.gz"
+    elif [[ -f "${src_dir}/${db_name}.sql" && -s "${src_dir}/${db_name}.sql" ]]; then
+        db_file="${src_dir}/${db_name}.sql"
+    else
+        printf "%s\n" "${RED}Khong tim thay file backup database (${db_name}.sql.gz hoac ${db_name}.sql) trong ${src_dir}.${NC}"
+        _finish_restore 1
+        return 1
+    fi
+
+    printf "%s\n" "Dang khoi phuc full (ma nguon + database). Vui long doi..."
+    if ! _restore_source_safe; then
+        _finish_restore 1
+        return 1
+    fi
+    if ! _restore_db_safe "${db_file}"; then
+        _finish_restore 1
+        return 1
+    fi
+    _finish_restore 0
 }
 
 _run() {
@@ -547,6 +609,7 @@ _run() {
     done
 
     if [[ "${prompt_restore}" =~ ^([yY])$ ]]; then
+        restore_ts=$(date +%Y%m%d_%H%M%S)
         if [ "${type}" = "full" ]; then
             _restore_full
         elif [ "${type}" = "source" ]; then
@@ -560,6 +623,7 @@ _run() {
     fi
 }
 
+ALERT=""
 location=""
 type=""
 remote_name=""
@@ -568,6 +632,12 @@ remote_base=""
 use_index="no"
 domain=""
 date=""
+src_dir=""
+work_dir=""
+user=""
+db_name=""
+sql=""
+restore_ts=""
 
 _select_backup_location
 
@@ -580,12 +650,22 @@ else
         clear
         printf "${RED}%s${NC}\n" "Huy thao tac."
     else
-        if [[ "${location}" =~ ^(drive|onedrive)$ && ! -f "/root/.config/rclone/rclone.conf" ]]; then
-            _create_drive_connect
+        if [[ "${location}" == "drive" ]]; then
+            check_drive_remote=$(list_cloud_remotes)
+            if [ -z "${check_drive_remote}" ]; then
+                printf "%s\n" "${RED}Chua co ket noi cloud. Vui long ket noi o Menu Backup (4 Google Drive / 6 OneDrive / 7 S3) truoc.${NC}"
+            else
+                _run
+            fi
+        elif [[ "${location}" == "onedrive" ]]; then
+            check_onedrive_remote=$(grep -w "onedrive" "/root/.config/rclone/rclone.conf" 2>/dev/null | cut -f2 -d'=')
+            if [ -z "${check_onedrive_remote}" ]; then
+                printf "%s\n" "${RED}Chua co ket noi cloud. Vui long ket noi o Menu Backup (4 Google Drive / 6 OneDrive / 7 S3) truoc.${NC}"
+            else
+                _run
+            fi
         else
             _run
         fi
     fi
 fi
-
-menu_backup
