@@ -298,6 +298,16 @@ wordpress_deactivate_all_plugins(){
     . /var/hostvn/menu/controller/wordpress/deactivate_all_plugins
 }
 
+wordpress_list_plugins(){
+    local PLG_MODE="list"
+    . /var/hostvn/menu/controller/wordpress/plugins_manual
+}
+
+wordpress_update_plugin_manual(){
+    local PLG_MODE="manual"
+    . /var/hostvn/menu/controller/wordpress/plugins_manual
+}
+
 wordpress_optimize_database(){
     . /var/hostvn/menu/controller/wordpress/optimize_database
 }
