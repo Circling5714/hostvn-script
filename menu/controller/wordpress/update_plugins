@@ -32,33 +32,21 @@ _backup_confirm() {
     done
 }
 
-_backup() {
-    _cd_dir /home/"${user}"/"${domain}"
-    if [[ ! -d "home/backup/${CURRENT_DATE}/${domain}" ]]; then
-        mkdir -p home/backup/"${CURRENT_DATE}"/"${domain}"
-    fi
-    if [[ -f "/home/backup/${CURRENT_DATE}/${domain}/${domain}.tar.gz" ]]; then
-        rm -rf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${domain}".tar.gz
-    fi
-    tar -cpzvf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${domain}".tar.gz \
-        --exclude "public_html/wp-content/cache" public_html
-
-    _cd_dir /home/"${user}"/"${domain}"/public_html
-    if [[ -f "/home/backup/${CURRENT_DATE}/${domain}/${db_name}.sql" ]]; then
-        rm -rf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${db_name}".sql
-    fi
-    if [[ -f "/home/backup/${CURRENT_DATE}/${domain}/${db_name}.sql.gz" ]]; then
-        rm -rf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${db_name}".sql.gz
-    fi
-
-    _cd_dir /home/backup/"${CURRENT_DATE}"/"${domain}"
-    mysqldump -uadmin -p"${mysql_pwd}" "${db_name}" | gzip >"${db_name}".sql.gz
-}
-
 _update_plugins() {
-    _cd_dir /home/"${user}"/"${domain}"/public_html
-    wp plugin update --all --allow-root
-    chown -R "${user}":"${user}" ./*
+    local prev_pwd="${PWD}"
+    local wp_dir="/home/${user}/${domain}/public_html"
+    if ! cd "${wp_dir}"; then
+        printf "%s\n" "${RED}Khong the truy cap thu muc ${wp_dir}.${NC}"
+        return 1
+    fi
+    if ! wp plugin update --all --allow-root; then
+        chown -R "${user}:${user}" .
+        cd "${prev_pwd}" || true
+        return 1
+    fi
+    chown -R "${user}:${user}" .
+    cd "${prev_pwd}" || true
+    return 0
 }
 
 _run() {
@@ -68,19 +56,19 @@ _run() {
     if [ -z "${ALERT}" ]; then
         _backup_confirm
         if [[ "${prompt_backup}" =~ ^([yY])$ ]]; then
-            _make_backup_dir "${domain}"
-            _backup
+            if ! _wp_backup_site "${user}" "${domain}" "${db_name}"; then
+                printf "%s\n" "${RED}Backup du lieu that bai. Huy update plugins.${NC}"
+                return 1
+            fi
         fi
-        _update_plugins
-        if nginx -t; then
-            _restart_service
-            clear
+        if _update_plugins; then
+            if ! _restart_php_fpm; then
+                printf "%s\n" "${RED}Canh bao: Khoi dong lai PHP-FPM that bai. Vui long kiem tra dich vu PHP-FPM.${NC}"
+            fi
             printf "%s\n" "${GREEN}Update plugins thanh cong.${NC}"
         else
-            clear
-            nginx -t
-            printf "%s\n" "${RED}${lang_error_vhost}${NC}"
-            printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            printf "%s\n" "${RED}Update plugins that bai. Vui long kiem tra loi phia tren.${NC}"
+            return 1
         fi
     else
         clear
@@ -88,20 +76,22 @@ _run() {
     fi
 }
 
-ALERT=""
-prompt_backup=""
-domain=""
-_select_wordpress_website
-if [[ -z "${domain}" && -z "${ALERT}" ]]; then
-    clear
-    printf "%s\n" "${RED}Ban da chon huy thao tac.${NC}"
+if ! command -v wp >/dev/null 2>&1; then
+    printf "%s\n" "${RED}WP-CLI (wp) chua duoc cai dat hoac khong co trong PATH.${NC}"
 else
-    if [ -z "${ALERT}" ]; then
-        _run
-    else
+    ALERT=""
+    prompt_backup=""
+    domain=""
+    _select_wordpress_website
+    if [[ -z "${domain}" && -z "${ALERT}" ]]; then
         clear
-        printf "%s\n" "${ALERT}"
+        printf "%s\n" "${RED}Ban da chon huy thao tac.${NC}"
+    else
+        if [ -z "${ALERT}" ]; then
+            _run
+        else
+            clear
+            printf "%s\n" "${ALERT}"
+        fi
     fi
 fi
-
-wordpress_plugins_manage

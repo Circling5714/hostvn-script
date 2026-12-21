@@ -73,31 +73,145 @@ _select_domain(){
 
 _select_wordpress_website(){
     domain=""
+    local prev_pwd="${PWD}" entry_domain d u
+    local -a domains=()
     #https://www.cyberciti.biz/faq/linux-unix-shell-check-if-directory-empty/
-    if [[ "$(ls -A "${USER_DIR}")" ]]; then
-        echo "${LIST_DOMAIN}"
-        domains=()
-        _cd_dir "${USER_DIR}"
+    if [[ -d "${USER_DIR}" && -n "$(ls -A "${USER_DIR}")" ]]; then
+        if ! cd "${USER_DIR}"; then
+            ALERT=$(printf "${RED}%s${NC}\n" "Khong ton tai website nao su dung WordPress tren VPS.")
+            return
+        fi
         #https://stackoverflow.com/a/2437466
         #https://stackoverflow.com/a/1951523
         #https://stackoverflow.com/a/46882842
         for entry_domain in .*.conf; do
-            domain=${entry_domain/.}
-            domain=${domain//.conf}
-            user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-            if [[ -d "/home/${user}/${domain}/public_html/wp-content" ]]; then
-                domains+=("${domain}")
+            [ -f "${entry_domain}" ] || continue
+            d="${entry_domain#.}"
+            d="${d%.conf}"
+            u=$(grep -w "username" "${USER_DIR}/.${d}.conf" | cut -f2 -d'=')
+            if [[ -n "${u}" && -d "/home/${u}/${d}/public_html/wp-content" ]]; then
+                domains+=("${d}")
             fi
         done
+        cd "${prev_pwd}" || true
+        domain=""
+        if [ "${#domains[@]}" -eq 0 ]; then
+            ALERT=$(printf "${RED}%s${NC}\n" "Khong ton tai website nao su dung WordPress tren VPS.")
+            return
+        fi
+        echo "${LIST_DOMAIN}"
         PS3="${INPUT_SELECT} [0 = Thoat]: "
         select opt_domain in "${domains[@]}"
         do
             domain=$opt_domain
             break
-        done
+        done || exit 0
     else
         ALERT=$(printf "${RED}%s${NC}\n" "Khong ton tai website nao su dung WordPress tren VPS.")
     fi
+}
+
+_wp_backup_site(){
+    local user="$1" domain="$2" db_name="$3"
+    local bdate="${CURRENT_DATE:-$(date +%Y-%m-%d)}"
+
+    if [ -z "${user}" ] || [ -z "${domain}" ] || [ -z "${db_name}" ]; then
+        printf '%s\n' "${RED}Thieu thong tin user, domain hoac db_name de backup.${NC}"
+        return 1
+    fi
+    if ! [[ "${user}" =~ ^[a-zA-Z0-9._-]+$ ]] || [[ "${user}" == "." || "${user}" == ".." ]]; then
+        printf '%s\n' "${RED}Username khong hop le de backup.${NC}"
+        return 1
+    fi
+    if ! [[ "${domain}" =~ ^[a-zA-Z0-9.-]+$ ]] || [[ "${domain}" == *..* || "${domain}" == .* || "${domain}" == *. ]]; then
+        printf '%s\n' "${RED}Ten mien khong hop le de backup.${NC}"
+        return 1
+    fi
+    if ! [[ "${db_name}" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
+        printf '%s\n' "${RED}Ten database khong hop le de backup.${NC}"
+        return 1
+    fi
+    if ! [[ "${bdate}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+        printf '%s\n' "${RED}Ngay backup khong hop le.${NC}"
+        return 1
+    fi
+    if [ ! -d "/home/${user}/${domain}/public_html" ]; then
+        printf '%s\n' "${RED}Khong tim thay thu muc /home/${user}/${domain}/public_html.${NC}"
+        return 1
+    fi
+
+    local bak_dir="/home/backup/${bdate}/${domain}"
+    mkdir -p "${bak_dir}" || return 1
+    chmod 700 "${bak_dir}" || return 1
+
+    local web_tmp="${bak_dir}/${domain}.tar.gz.tmp"
+    local web_dst="${bak_dir}/${domain}.tar.gz"
+    rm -f "${web_tmp}"
+    tar -cpzf "${web_tmp}" -C "/home/${user}/${domain}" \
+        --exclude "public_html/wp-content/cache" public_html
+    local tar_rc=$?
+    if [ "${tar_rc}" -ge 2 ] || [ ! -s "${web_tmp}" ]; then
+        rm -f "${web_tmp}"
+        printf '%s\n' "${RED}Backup ma nguon website ${domain} that bai (tar exit ${tar_rc}).${NC}"
+        return 1
+    fi
+    if ! chmod 600 "${web_tmp}" || ! mv -f "${web_tmp}" "${web_dst}"; then
+        rm -f "${web_tmp}"
+        printf '%s\n' "${RED}Khong the luu file backup ma nguon website ${domain}.${NC}"
+        return 1
+    fi
+
+    local dump_bin="mariadb-dump"
+    command -v "${dump_bin}" >/dev/null 2>&1 || dump_bin="mysqldump"
+    if ! command -v "${dump_bin}" >/dev/null 2>&1; then
+        printf '%s\n' "${RED}Khong tim thay mariadb-dump hoac mysqldump.${NC}"
+        return 1
+    fi
+
+    local client_bin="mariadb"
+    command -v "${client_bin}" >/dev/null 2>&1 || client_bin="mysql"
+
+    local defaults_file=""
+    local -a auth_args=()
+    if ! command -v "${client_bin}" >/dev/null 2>&1 || ! "${client_bin}" -e "SELECT 1;" >/dev/null 2>&1; then
+        if [ -z "${mysql_pwd:-}" ]; then
+            printf '%s\n' "${RED}Khong the ket noi MariaDB/MySQL de backup database ${db_name}.${NC}"
+            return 1
+        fi
+        defaults_file=$(umask 077 && mktemp /tmp/hostvn_mycnf.XXXXXX) || return 1
+        if ! chmod 600 "${defaults_file}"; then
+            rm -f "${defaults_file}"
+            return 1
+        fi
+        local esc_pwd="${mysql_pwd//\\/\\\\}"
+        esc_pwd="${esc_pwd//\"/\\\"}"
+        if ! printf '[client]\nuser=admin\npassword="%s"\n' "${esc_pwd}" > "${defaults_file}"; then
+            rm -f "${defaults_file}"
+            return 1
+        fi
+        auth_args=("--defaults-extra-file=${defaults_file}")
+    fi
+
+    local db_tmp="${bak_dir}/${db_name}.sql.gz.tmp"
+    local db_dst="${bak_dir}/${db_name}.sql.gz"
+    rm -f "${db_tmp}"
+    "${dump_bin}" "${auth_args[@]}" --single-transaction --routines --triggers --events "${db_name}" | gzip -c > "${db_tmp}"
+    local -a ps=("${PIPESTATUS[@]}")
+    [ -n "${defaults_file}" ] && rm -f "${defaults_file}"
+
+    local db_size=0
+    [ -f "${db_tmp}" ] && db_size=$(stat -c%s "${db_tmp}" 2>/dev/null || echo 0)
+    if [ "${ps[0]:-1}" -ne 0 ] || [ "${ps[1]:-1}" -ne 0 ] || [ "${db_size}" -le 20 ] || ! gzip -t "${db_tmp}" 2>/dev/null; then
+        rm -f "${db_tmp}"
+        printf '%s\n' "${RED}Backup database ${db_name} that bai.${NC}"
+        return 1
+    fi
+    if ! chmod 600 "${db_tmp}" || ! mv -f "${db_tmp}" "${db_dst}"; then
+        rm -f "${db_tmp}"
+        printf '%s\n' "${RED}Khong the luu file backup database ${db_name}.${NC}"
+        return 1
+    fi
+    return 0
 }
 
 # Select Source
