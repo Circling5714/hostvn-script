@@ -39,7 +39,7 @@ _update_wp() {
         printf "%s\n" "${RED}Khong the truy cap thu muc ${wp_dir}.${NC}"
         return 1
     fi
-    if ! wp core update --allow-root; then
+    if ! wp core update "$@" --allow-root; then
         chown -R "${user}:${user}" .
         cd "${prev_pwd}" || true
         return 1
@@ -59,6 +59,56 @@ _run() {
     check_is_wordpress "${user}" "${domain}"
 
     if [ -z "${ALERT}" ]; then
+        local wp_dir="/home/${user}/${domain}/public_html"
+        if grep -qx 'lockdown_status=yes' "${USER_DIR}/.${domain}.conf" 2>/dev/null \
+            || (command -v lsattr >/dev/null 2>&1 && lsattr -d "${wp_dir}" "${wp_dir}/wp-admin" 2>/dev/null | awk '{print $1}' | grep -q 'i'); then
+            printf "%s\n" "${RED}Website dang bat WordPress Lockdown (chattr +i). Vui long tat Lockdown (Menu WordPress > 9) truoc khi cap nhat.${NC}"
+            return 1
+        fi
+
+        local old_wp_ver avail_wp wp_choice target_wp_ver new_wp_ver
+        old_wp_ver=$(wp core version --path="${wp_dir}" --allow-root 2>/dev/null || echo "unknown")
+        avail_wp=$(wp core check-update --path="${wp_dir}" --allow-root --fields=version,update_type --format=table 2>/dev/null || true)
+        printf "Phien ban WordPress hien tai: %s\n" "${old_wp_ver}"
+        if [ -n "${avail_wp}" ]; then
+            printf "%s\n" "${avail_wp}"
+        else
+            printf "%s\n" "Da la ban moi nhat"
+        fi
+
+        printf "\n"
+        printf "1. Chi cap nhat ban va cung nhanh (--minor) [Khuyen dung]\n"
+        printf "2. Cap nhat len ban moi nhat (Major)\n"
+        printf "3. Nhap phien ban cu the (VD: 7.0.9)\n"
+        printf "0. Huy\n"
+        read -r -p "Chon kieu cap nhat [0-3]: " wp_choice || return 0
+
+        local -a wp_update_args=()
+        case "${wp_choice}" in
+            1)
+                wp_update_args=(--minor)
+                ;;
+            2)
+                wp_update_args=()
+                ;;
+            3)
+                read -r -p "Nhap phien ban WordPress (VD: 7.0.9): " target_wp_ver || return 0
+                if [[ ! "${target_wp_ver}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+                    printf "%s\n" "${RED}Phien ban khong hop le (VD: 7.0.9).${NC}"
+                    return 1
+                fi
+                wp_update_args=(--version="${target_wp_ver}")
+                ;;
+            0)
+                printf "%s\n" "Da huy cap nhat."
+                return 0
+                ;;
+            *)
+                printf "%s\n" "${WRONG_OPTION}"
+                return 1
+                ;;
+        esac
+
         _backup_confirm
         if [[ "${prompt_backup}" =~ ^([yY])$ ]]; then
             if ! _wp_backup_site "${user}" "${domain}" "${db_name}"; then
@@ -66,11 +116,12 @@ _run() {
                 return 1
             fi
         fi
-        if _update_wp; then
+        if _update_wp "${wp_update_args[@]}"; then
             if ! _restart_php_fpm; then
                 printf "%s\n" "${RED}Canh bao: Khoi dong lai PHP-FPM that bai. Vui long kiem tra dich vu PHP-FPM.${NC}"
             fi
-            printf "%s\n" "${GREEN}Cap nhat WordPress thanh cong.${NC}"
+            new_wp_ver=$(wp core version --path="${wp_dir}" --allow-root 2>/dev/null || echo "unknown")
+            printf "%s\n" "${GREEN}Cap nhat WordPress thanh cong (${old_wp_ver} -> ${new_wp_ver}).${NC}"
         else
             printf "%s\n" "${RED}Cap nhat WordPress that bai. Vui long kiem tra loi phia tren.${NC}"
             return 1

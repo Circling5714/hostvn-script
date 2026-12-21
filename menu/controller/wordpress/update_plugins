@@ -54,6 +54,13 @@ _run() {
     check_is_wordpress "${user}" "${domain}"
 
     if [ -z "${ALERT}" ]; then
+        local wp_dir="/home/${user}/${domain}/public_html"
+        if grep -qx 'lockdown_status=yes' "${USER_DIR}/.${domain}.conf" 2>/dev/null \
+            || (command -v lsattr >/dev/null 2>&1 && lsattr -d "${wp_dir}" "${wp_dir}/wp-admin" 2>/dev/null | awk '{print $1}' | grep -q 'i'); then
+            printf "%s\n" "${RED}Website dang bat WordPress Lockdown (chattr +i). Vui long tat Lockdown (Menu WordPress > 9) truoc khi cap nhat.${NC}"
+            return 1
+        fi
+
         _backup_confirm
         if [[ "${prompt_backup}" =~ ^([yY])$ ]]; then
             if ! _wp_backup_site "${user}" "${domain}" "${db_name}"; then
