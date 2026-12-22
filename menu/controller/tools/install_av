@@ -13,199 +13,541 @@
 source /var/hostvn/menu/validate/rule
 source /var/hostvn/menu/helpers/function
 
-_select_action() {
-    clear
-    PS3="Nhap vao lua chon cua ban [ 1 - 4 ]: "
-    options=("Install ClamAV" "Install ImunifyAV" "Scan Malware" "Uninstall AV" "Cancel")
-    select opt in "${options[@]}"; do
-        case $opt in
-        "Install ClamAV")
-            action="install_clamav"
-            break
-            ;;
-        "Install ImunifyAV")
-            action="install_imav"
-            break
-            ;;
-        "Uninstall AV")
-            action="uninstall"
-            break
-            ;;
-        "Scan Malware")
-            action="scan"
-            break
-            ;;
-        "Cancel")
-            action="cancel"
-            break
-            ;;
-        *) printf "${RED}%s${NC}\n" "Lua chon cua ban khong chinh xac. Vui long chon lai." ;;
-        esac
-    done
+IMAV_ALERT_SCRIPT="/var/hostvn/menu/cronjob/imav_scan_alert"
+IMAV_TG_CONF="/var/hostvn/.imav_telegram.conf"
+MAIN_TG_CONF="/var/hostvn/.telegram_bot.conf"
+
+_av_read_conf_val() {
+    local file="$1" key="$2"
+    [[ -r "${file}" ]] || return 1
+    awk -v k="${key}" '
+        /^[[:space:]]*#/ { next }
+        {
+            idx = index($0, "=")
+            if (idx == 0) next
+            lhs = substr($0, 1, idx - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+            if (lhs == k) {
+                val = substr($0, idx + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+                gsub(/\r$/, "", val)
+                if ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") ||
+                    (substr(val, 1, 1) == "'"'"'" && substr(val, length(val), 1) == "'"'"'")) {
+                    val = substr(val, 2, length(val) - 2)
+                }
+                print val
+                exit 0
+            }
+        }
+    ' "${file}"
 }
 
-_select_av() {
-    clear
-    PS3="Nhap vao lua chon cua ban [ 1 - 3 ]: "
-    options=("Uninstall ClamAV" "Uninstall ImunifyAV" "Cancel")
-    select opt in "${options[@]}"; do
-        case $opt in
-        "Uninstall ClamAV")
-            av="clamav"
-            break
-            ;;
-        "Uninstall ImunifyAV")
-            av="imav"
-            break
-            ;;
-        "Cancel")
-            av="cancel"
-            break
-            ;;
-        *) printf "${RED}%s${NC}\n" "Lua chon cua ban khong chinh xac. Vui long chon lai." ;;
-        esac
-    done
-}
-
-_install_clamav() {
-    if [[ "$(clamscan --version)" =~ .*"ClamAV".* ]]; then
-        clear
-        printf "%s\n" "${RED}Ban da cai dat ClamAV roi.${NC}"
-    elif [ -f "/usr/share/nginx/private/imav/index.php" ]; then
-        clear
-        printf "%s\n" "${RED}Ban da cai dat ImunifyAV roi.${NC}"
+_av_mask_token() {
+    local tok="$1"
+    local len=${#tok}
+    if [[ ${len} -le 10 ]]; then
+        printf '%s' "******"
     else
-        apt-get update -y
-        apt autoremove -y
-        apt-get install clamav clamav-daemon -y
-        systemctl stop clamav-freshclam
-        check_expert_db=$(grep -w "expert" "/etc/clamav/freshclam.conf")
-        if [ -z "${check_expert_db}" ]; then
-            {
-                echo "DatabaseCustomURL https://cdn.malware.expert/malware.expert.ndb"
-                echo "DatabaseCustomURL https://cdn.malware.expert/malware.expert.hdb"
-                echo "DatabaseCustomURL https://cdn.malware.expert/malware.expert.ldb"
-                echo "DatabaseCustomURL https://cdn.malware.expert/malware.expert.fp"
-            } >>/etc/clamav/freshclam.conf
-        fi
-        freshclam
-        systemctl start clamav-freshclam
-        systemctl enable clamav-freshclam
+        printf '%s...%s' "${tok:0:6}" "${tok:$((len - 4)):4}"
     fi
 }
 
-_install_imav() {
-    if [ -f "/usr/share/nginx/private/imav/index.php" ]; then
-        clear
-        printf "%s\n" "${RED}Ban da cai dat ImunifyAV roi.${NC}"
-    elif [[ "$(clamscan --version)" =~ .*"ClamAV".* ]]; then
-        clear
-        printf "%s\n" "${RED}Ban da cai dat ClamAV roi.${NC}"
-    else
-        OS=$(grep -w "ID" "/etc/os-release" | cut -f2 -d'=' | cut -f2 -d'"')
-        OS_VER=$(grep "^VERSION_ID=" "/etc/os-release" | cut -f2 -d'=' | cut -f2 -d'"')
+_write_imav_integration() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf "%s\n" "${RED}Thieu python3 de tao script tich hop ImunifyAV.${NC}"
+        return 1
+    fi
 
-        AV_OS_SUPPORT=('18.04' '20.04' '22.04' '24.04' '26.04')
-        if [[ "${OS}" == "ubuntu" && " ${AV_OS_SUPPORT[*]} " == *" ${OS_VER} "* ]]; then
-            mkdir -p /etc/sysconfig/imunify360
-            mkdir -p /usr/share/nginx/private/imav
-            mkdir -p /var/hostvn/imav
-            cat >"/etc/sysconfig/imunify360/integration.conf" <<END
+    mkdir -p /etc/sysconfig/imunify360 /var/hostvn/imav /usr/share/nginx/private/imav || return 1
+
+    local nginx_user="www-data"
+    if id nginx >/dev/null 2>&1; then
+        nginx_user="nginx"
+    fi
+    chown "${nginx_user}:${nginx_user}" /usr/share/nginx/private/imav || return 1
+
+    local pam_service="login"
+    if [[ -f /etc/pam.d/system-auth ]]; then
+        pam_service="system-auth"
+    fi
+
+    cat > /var/hostvn/imav/get-users-script.sh <<'EOF'
+#!/usr/bin/env python3
+import glob, json, os, pwd
+
+users = []
+seen = set()
+for conf in sorted(glob.glob("/var/hostvn/users/.*.conf")):
+    if not os.path.isfile(conf):
+        continue
+    u = ""
+    d = ""
+    try:
+        with open(conf, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k == "username":
+                    u = v
+                elif k == "domain":
+                    d = v
+    except OSError:
+        continue
+    if not d:
+        base = os.path.basename(conf)
+        if base.startswith(".") and base.endswith(".conf"):
+            d = base[1:-5]
+    if not u or not d or u in seen:
+        continue
+    try:
+        pw = pwd.getpwnam(u)
+    except KeyError:
+        continue
+    seen.add(u)
+    users.append({
+        "id": pw.pw_uid,
+        "username": u,
+        "owner": "root",
+        "domain": d,
+        "package": {"name": "hostvn", "owner": "root"},
+        "email": f"{u}@{d}",
+        "locale_code": "EN_us",
+    })
+
+print(json.dumps({"data": users, "metadata": {"result": "ok"}}))
+EOF
+
+    cat > /var/hostvn/imav/get-domains-script.sh <<'EOF'
+#!/usr/bin/env python3
+import glob, json, os
+
+domains = {}
+for conf in sorted(glob.glob("/var/hostvn/users/.*.conf")):
+    if not os.path.isfile(conf):
+        continue
+    u = ""
+    d = ""
+    try:
+        with open(conf, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k == "username":
+                    u = v
+                elif k == "domain":
+                    d = v
+    except OSError:
+        continue
+    if not d:
+        base = os.path.basename(conf)
+        if base.startswith(".") and base.endswith(".conf"):
+            d = base[1:-5]
+    if not u or not d:
+        continue
+    doc_root = f"/home/{u}/{d}/public_html"
+    if not os.path.isdir(doc_root):
+        continue
+    domains[d] = {
+        "document_root": doc_root,
+        "is_main": True,
+        "owner": u,
+    }
+
+print(json.dumps({"data": domains, "metadata": {"result": "ok"}}))
+EOF
+
+    cat > /var/hostvn/imav/get-admins-script.sh <<'EOF'
+#!/usr/bin/env python3
+import json
+
+print(json.dumps({
+    "data": [{
+        "name": "root",
+        "unix_user": "root",
+        "locale_code": "en_US",
+        "email": "root@localhost",
+        "is_main": True,
+    }],
+    "metadata": {"result": "ok"},
+}))
+EOF
+
+    chmod 755 \
+        /var/hostvn/imav/get-users-script.sh \
+        /var/hostvn/imav/get-domains-script.sh \
+        /var/hostvn/imav/get-admins-script.sh || return 1
+
+    cat > /etc/sysconfig/imunify360/integration.conf <<EOF
 [paths]
 ui_path = /usr/share/nginx/private/imav
-ui_path_owner = nginx:nginx
+ui_path_owner = ${nginx_user}:${nginx_user}
 
 [integration_scripts]
 users = /var/hostvn/imav/get-users-script.sh
-admins = /var/hostvn/imav/to/get-admins-script.sh
+admins = /var/hostvn/imav/get-admins-script.sh
 domains = /var/hostvn/imav/get-domains-script.sh
 
 [pam]
-service_name = system-auth
-END
+service_name = ${pam_service}
+EOF
 
-            wget https://repo.imunify360.cloudlinux.com/defence360/imav-deploy.sh
-            bash imav-deploy.sh
-            rm -rf imav-deploy.sh
-        else
-            clear
-            printf "%s\n" "${RED}ImunifyAV chi ho tro Ubuntu 18.04/20.04/22.04/24.04/26.04."
+    local s out
+    for s in /var/hostvn/imav/get-users-script.sh /var/hostvn/imav/get-domains-script.sh /var/hostvn/imav/get-admins-script.sh; do
+        if ! out=$("${s}") || ! printf '%s' "${out}" | python3 -m json.tool >/dev/null 2>&1; then
+            printf "%s\n" "${RED}Loi kiem tra JSON script tich hop ImunifyAV: ${s}${NC}"
+            return 1
         fi
+    done
+    return 0
+}
+
+_install_imav() {
+    if command -v imunify-antivirus >/dev/null 2>&1; then
+        printf "%s\n" "${RED}Ban da cai dat ImunifyAV roi.${NC}"
+        return 0
+    fi
+    if command -v clamscan >/dev/null 2>&1; then
+        printf "%s\n" "${RED}Ban da cai dat ClamAV roi. Vui long go ClamAV truoc khi cai ImunifyAV.${NC}"
+        return 1
+    fi
+
+    local os_id os_ver
+    os_id=$(grep -m1 '^ID=' /etc/os-release 2>/dev/null | cut -f2 -d'=' | tr -d '"')
+    os_ver=$(grep -m1 '^VERSION_ID=' /etc/os-release 2>/dev/null | cut -f2 -d'=' | tr -d '"')
+
+    local -a av_os_support=('18.04' '20.04' '22.04' '24.04' '26.04')
+    if [[ "${os_id}" != "ubuntu" || " ${av_os_support[*]} " != *" ${os_ver} "* ]]; then
+        printf "%s\n" "${RED}ImunifyAV chi ho tro Ubuntu 18.04/20.04/22.04/24.04/26.04.${NC}"
+        return 1
+    fi
+
+    if ! _write_imav_integration; then
+        printf "%s\n" "${RED}Khoi tao cau hinh tich hop ImunifyAV that bai.${NC}"
+        return 1
+    fi
+
+    local tmp_deploy
+    if ! tmp_deploy=$(mktemp /tmp/imav-deploy.XXXXXX.sh) || ! chmod 700 "${tmp_deploy}"; then
+        printf "%s\n" "${RED}Khong the tao file tam de tai imav-deploy.sh.${NC}"
+        return 1
+    fi
+
+    printf "%s\n" "${GREEN}Dang tai bo cai dat ImunifyAV Standalone (Free)...${NC}"
+    if ! curl -fsSL --max-time 60 "https://repo.imunify360.cloudlinux.com/defence360/imav-deploy.sh" -o "${tmp_deploy}" || [[ ! -s "${tmp_deploy}" ]]; then
+        rm -f "${tmp_deploy}"
+        printf "%s\n" "${RED}Tai imav-deploy.sh that bai.${NC}"
+        return 1
+    fi
+
+    local deploy_rc=0
+    bash "${tmp_deploy}" || deploy_rc=$?
+    rm -f "${tmp_deploy}"
+
+    if [[ ${deploy_rc} -ne 0 ]] || ! command -v imunify-antivirus >/dev/null 2>&1; then
+        printf "%s\n" "${RED}Cai dat ImunifyAV that bai (exit ${deploy_rc}).${NC}"
+        return 1
+    fi
+
+    printf "%s\n" "${GREEN}Cai dat ImunifyAV Standalone (Free) thanh cong.${NC}"
+    systemctl status imunify-antivirus --no-pager -l 2>/dev/null | head -n 10 || true
+    printf "%s\n" "${YELLOW}Goi y: Chon muc 5 de cau hinh/test Telegram va muc 4 de bat lich quet tu dong (Cron).${NC}"
+    return 0
+}
+
+_scan_malware() {
+    if command -v imunify-antivirus >/dev/null 2>&1; then
+        if [[ ! -f "${IMAV_ALERT_SCRIPT}" ]]; then
+            printf "%s\n" "${RED}Khong tim thay script ${IMAV_ALERT_SCRIPT}.${NC}"
+            return 1
+        fi
+        printf "%s\n" "${GREEN}Dang chay quet ImunifyAV + kiem tra WordPress DB...${NC}"
+        if ! bash "${IMAV_ALERT_SCRIPT}" --manual; then
+            printf "%s\n" "${RED}Qua trinh quet co loi. Vui long kiem tra bao cao phia tren.${NC}"
+            return 1
+        fi
+        return 0
+    elif command -v clamscan >/dev/null 2>&1; then
+        printf "%s\n" "${GREEN}Update Malware Database (freshclam)...${NC}"
+        freshclam || true
+        printf "%s\n" "${GREEN}${PROCESSING:-Dang quet ClamAV...}${NC}"
+        (umask 077; nice -n 19 ionice -c3 clamscan --infected --recursive --exclude-dir='^/home/backup' /home | tee /var/log/hostvn-clamav-scan.log)
+        chmod 600 /var/log/hostvn-clamav-scan.log 2>/dev/null || true
+        printf "%s\n" "${GREEN}Hoan tat Scan Malware. Log duoc luu tai: /var/log/hostvn-clamav-scan.log${NC}"
+        return 0
+    else
+        printf "%s\n" "${RED}Ban chua cai dat Antivirus Software (ImunifyAV hoac ClamAV).${NC}"
+        return 1
     fi
 }
 
-_scan_malware(){
-    if [[ "$(clamscan --version)" =~ .*"ClamAV".* ]]; then
-        printf "%s\n" "${GREEN}Update Malware Database...${NC}"
-        sleep 2
-        freshclam
-        clear
-
-        printf "%s\n" "${GREEN}${PROCESSING}${NC}"
-        sleep 2
-        clamscan --infected --recursive /home
-        printf "Hoan tat Scan Malware. Theo doi log tren de kiem tra cac file bị nghi ngo la ma doc."
-        echo ""
-        sleep 2
-    elif [ -f "/usr/share/nginx/private/imav/index.php" ]; then
-        clear
-        printf "%s\n" "${RED}Vui long truy cap: http://${IPADDRESS}:${admin_port}/imav de su dung ImunifyAV"
-    else
-       clear
-       printf "%s\n" "${RED}Ban chua cai dat Antivirus Software.${NC}"
+_list_malicious() {
+    if ! command -v imunify-antivirus >/dev/null 2>&1; then
+        printf "%s\n" "${RED}ImunifyAV chua duoc cai dat.${NC}"
+        return 1
     fi
+    imunify-antivirus malware malicious list --limit 100
+}
+
+_validate_cron_expr() {
+    local expr="$1"
+    [[ "${expr}" == *$'\n'* || "${expr}" == *$'\r'* ]] && return 1
+    local -a fields=()
+    read -ra fields <<< "${expr}"
+    [[ ${#fields[@]} -eq 5 ]] || return 1
+    local f
+    for f in "${fields[@]}"; do
+        [[ "${f}" =~ ^[0-9*/,-]+$ ]] || return 1
+    done
+    return 0
+}
+
+_remove_imav_cron() {
+    local tmp_cron
+    tmp_cron=$(mktemp /tmp/hostvn_cron.XXXXXX) || return 1
+    crontab -l 2>/dev/null | grep -v 'imav_scan_alert' > "${tmp_cron}" || true
+    crontab "${tmp_cron}"
+    local rc=$?
+    rm -f "${tmp_cron}"
+    return ${rc}
+}
+
+_manage_imav_cron() {
+    local cur_cron
+    cur_cron=$(crontab -l 2>/dev/null | grep 'imav_scan_alert' || true)
+    printf "%s\n" "=== Lich quet tu dong ImunifyAV (Cron) ==="
+    if [[ -n "${cur_cron}" ]]; then
+        printf "%s\n" "${GREEN}Trang thai: DANG BAT${NC}"
+        printf "Lich hien tai: %s\n" "${cur_cron}"
+    else
+        printf "%s\n" "${YELLOW}Trang thai: DANG TAT${NC}"
+    fi
+    echo
+    printf "%s\n" "1. Bat / Doi lich quet tu dong (mac dinh: 0 3 * * *)"
+    printf "%s\n" "2. Tat lich quet tu dong"
+    printf "%s\n" "0. Quay lai"
+
+    local c_opt=""
+    read -r -p "Nhap lua chon [0-2]: " c_opt || return 0
+    case "${c_opt}" in
+        1)
+            local cron_expr=""
+            read -r -p "Nhap bieu thuc cron 5 truong [Enter = 0 3 * * *]: " cron_expr || return 0
+            [[ -z "${cron_expr}" ]] && cron_expr="0 3 * * *"
+            if ! _validate_cron_expr "${cron_expr}"; then
+                printf "%s\n" "${RED}Bieu thuc cron khong hop le (phai gom 5 truong chi chua 0-9, *, /, ,, -).${NC}"
+                return 1
+            fi
+            local tmp_cron
+            tmp_cron=$(mktemp /tmp/hostvn_cron.XXXXXX) || return 1
+            crontab -l 2>/dev/null | grep -v 'imav_scan_alert' > "${tmp_cron}" || true
+            printf '%s /bin/bash %s >/dev/null 2>&1\n' "${cron_expr}" "${IMAV_ALERT_SCRIPT}" >> "${tmp_cron}"
+            if crontab "${tmp_cron}"; then
+                rm -f "${tmp_cron}"
+                printf "%s\n" "${GREEN}Da cap nhat lich quet tu dong: ${cron_expr}${NC}"
+            else
+                rm -f "${tmp_cron}"
+                printf "%s\n" "${RED}Cap nhat crontab that bai.${NC}"
+                return 1
+            fi
+            ;;
+        2)
+            if _remove_imav_cron; then
+                printf "%s\n" "${GREEN}Da tat lich quet tu dong ImunifyAV.${NC}"
+            else
+                printf "%s\n" "${RED}Tat lich quet tu dong that bai.${NC}"
+                return 1
+            fi
+            ;;
+        0|"")
+            return 0
+            ;;
+        *)
+            printf "%s\n" "${RED}${WRONG_OPTION:-Lua chon khong hop le.}${NC}"
+            ;;
+    esac
+}
+
+_config_imav_telegram() {
+    printf "%s\n" "=== Cau hinh Telegram canh bao ImunifyAV ==="
+    local t1 c1 t2 c2
+    if [[ -r "${IMAV_TG_CONF}" ]]; then
+        t1=$(_av_read_conf_val "${IMAV_TG_CONF}" "BOT_TOKEN" || true)
+        c1=$(_av_read_conf_val "${IMAV_TG_CONF}" "ALLOWED_CHAT_IDS" || true)
+        [[ -z "${c1}" ]] && c1=$(_av_read_conf_val "${IMAV_TG_CONF}" "CHAT_IDS" || true)
+        printf "%s\n" "${GREEN}Cau hinh rieng (${IMAV_TG_CONF}): Token=$(_av_mask_token "${t1}") | Chat IDs=${c1}${NC}"
+    else
+        printf "%s\n" "Cau hinh rieng (${IMAV_TG_CONF}): Chua thiet lap"
+    fi
+
+    if [[ -r "${MAIN_TG_CONF}" ]]; then
+        t2=$(_av_read_conf_val "${MAIN_TG_CONF}" "BOT_TOKEN" || true)
+        c2=$(_av_read_conf_val "${MAIN_TG_CONF}" "ALLOWED_CHAT_IDS" || true)
+        printf "%s\n" "${GREEN}Cau hinh dung chung (${MAIN_TG_CONF}): Token=$(_av_mask_token "${t2}") | Chat IDs=${c2}${NC}"
+    else
+        printf "%s\n" "Cau hinh dung chung (${MAIN_TG_CONF}): Chua thiet lap"
+    fi
+    echo
+    printf "%s\n" "1. Gui tin nhan test Telegram ngay"
+    printf "%s\n" "2. Nhap Bot Token & Chat ID rieng (${IMAV_TG_CONF})"
+    printf "%s\n" "3. Xoa cau hinh rieng (dung lai .telegram_bot.conf)"
+    printf "%s\n" "0. Quay lai"
+
+    local tg_opt=""
+    read -r -p "Nhap lua chon [0-3]: " tg_opt || return 0
+    case "${tg_opt}" in
+        1)
+            bash "${IMAV_ALERT_SCRIPT}" --test-telegram
+            ;;
+        2)
+            local new_tok="" new_cids=""
+            read -r -p "Nhap Bot Token (tu @BotFather) [0 = Huy]: " new_tok || return 0
+            [[ -z "${new_tok}" || "${new_tok}" == "0" ]] && return 0
+            if [[ ! "${new_tok}" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+                printf "%s\n" "${RED}Dinh dang Bot Token khong hop le.${NC}"
+                return 1
+            fi
+            if ! curl -fsS --max-time 15 "https://api.telegram.org/bot${new_tok}/getMe" 2>/dev/null | grep -q '"ok":true'; then
+                printf "%s\n" "${RED}Bot Token khong hop le hoac khong ket noi duoc Telegram API.${NC}"
+                return 1
+            fi
+            read -r -p "Nhap Chat ID (nhieu ID cach nhau boi dau phay, VD: 123456,-100999): " new_cids || return 0
+            new_cids="${new_cids// /}"
+            if [[ -z "${new_cids}" || ! "${new_cids}" =~ ^-?[0-9]+(,-?[0-9]+)*$ ]]; then
+                printf "%s\n" "${RED}Chat ID khong hop le.${NC}"
+                return 1
+            fi
+            (
+                umask 077
+                printf 'BOT_TOKEN="%s"\nALLOWED_CHAT_IDS="%s"\n' "${new_tok}" "${new_cids}" > "${IMAV_TG_CONF}"
+            )
+            chmod 600 "${IMAV_TG_CONF}"
+            printf "%s\n" "${GREEN}Da luu cau hinh Telegram rieng tai ${IMAV_TG_CONF} (chmod 600).${NC}"
+            ;;
+        3)
+            rm -f "${IMAV_TG_CONF}"
+            printf "%s\n" "${GREEN}Da xoa cau hinh rieng. He thong se dung lai ${MAIN_TG_CONF} (neu co).${NC}"
+            ;;
+        0|"")
+            return 0
+            ;;
+        *)
+            printf "%s\n" "${RED}${WRONG_OPTION:-Lua chon khong hop le.}${NC}"
+            ;;
+    esac
+}
+
+_install_clamav() {
+    if command -v clamscan >/dev/null 2>&1; then
+        printf "%s\n" "${RED}Ban da cai dat ClamAV roi.${NC}"
+        return 0
+    fi
+    if command -v imunify-antivirus >/dev/null 2>&1; then
+        printf "%s\n" "${RED}Ban da cai dat ImunifyAV roi. Vui long go ImunifyAV truoc khi cai ClamAV.${NC}"
+        return 1
+    fi
+
+    printf "%s\n" "${GREEN}Dang cai dat ClamAV (CLI on-demand, khong cai clamav-daemon)...${NC}"
+    apt-get update -y
+    if ! apt-get install -y clamav; then
+        printf "%s\n" "${RED}Cai dat ClamAV that bai.${NC}"
+        return 1
+    fi
+    freshclam || true
+    printf "%s\n" "${GREEN}Cai dat ClamAV (CLI on-demand) thanh cong.${NC}"
+    return 0
 }
 
 _uninstall_av() {
-    if [ "${av}" == "clamav" ]; then
-        if [[ "$(clamscan --version)" =~ .*"ClamAV".* ]]; then
-            systemctl stop clamav-freshclam
-            apt-get remove clamav clamav-daemon -y
-            apt autoremove -y
+    local av=""
+    PS3="Nhap vao lua chon cua ban [ 1 - 3 ]: "
+    local -a options=("Uninstall ClamAV" "Uninstall ImunifyAV" "Cancel")
+    select opt in "${options[@]}"; do
+        case "${opt}" in
+            "Uninstall ClamAV")
+                av="clamav"
+                break
+                ;;
+            "Uninstall ImunifyAV")
+                av="imav"
+                break
+                ;;
+            "Cancel")
+                av="cancel"
+                break
+                ;;
+            *)
+                printf "${RED}%s${NC}\n" "Lua chon cua ban khong chinh xac. Vui long chon lai."
+                ;;
+        esac
+    done || return 0
+
+    if [[ "${av}" == "clamav" ]]; then
+        if command -v clamscan >/dev/null 2>&1; then
+            systemctl stop clamav-freshclam 2>/dev/null || true
+            apt-get remove -y clamav clamav-daemon
+            apt-get autoremove -y
+            printf "%s\n" "${GREEN}Da go cai dat ClamAV.${NC}"
         else
-            clear
             printf "%s\n" "${RED}Ban chua cai dat ClamAV.${NC}"
         fi
-    elif [ "${av}" == "imav" ]; then
-        if [ -f "/usr/share/nginx/private/imav/index.php" ]; then
-            wget https://repo.imunify360.cloudlinux.com/defence360/imav-deploy.sh
-            bash imav-deploy.sh --uninstall
-            rm -rf imav-deploy.sh
-            rm -rf /usr/share/nginx/private/imav
-            rm -rf /var/hostvn/imav
-            apt autoremove -y
+    elif [[ "${av}" == "imav" ]]; then
+        if command -v imunify-antivirus >/dev/null 2>&1 || [[ -d /var/hostvn/imav || -d /usr/share/nginx/private/imav ]]; then
+            local tmp_deploy
+            if tmp_deploy=$(mktemp /tmp/imav-deploy.XXXXXX.sh) && chmod 700 "${tmp_deploy}"; then
+                if curl -fsSL --max-time 60 "https://repo.imunify360.cloudlinux.com/defence360/imav-deploy.sh" -o "${tmp_deploy}" && [[ -s "${tmp_deploy}" ]]; then
+                    bash "${tmp_deploy}" --uninstall || true
+                fi
+                rm -f "${tmp_deploy}"
+            fi
+            _remove_imav_cron || true
+            rm -rf /usr/share/nginx/private/imav /var/hostvn/imav /etc/sysconfig/imunify360
+            apt-get autoremove -y
+            printf "%s\n" "${GREEN}Da go cai dat ImunifyAV.${NC}"
         else
-            clear
             printf "%s\n" "${RED}Ban chua cai dat ImunifyAV.${NC}"
         fi
     else
-        clear
-        printf "${RED}%s${NC}\n" "${lang_cancel_action}"
+        printf "${RED}%s${NC}\n" "${lang_cancel_action:-Da huy thao tac.}"
     fi
 }
 
+ALERT=""
 action=""
-av=""
 
-_select_action
+while true; do
+    echo
+    printf "%s=========================================%s\n" "${GREEN}" "${NC}"
+    printf "%s         Antivirus & Malware Scan        %s\n" "${GREEN}" "${NC}"
+    printf "%s=========================================%s\n" "${GREEN}" "${NC}"
+    printf "${GREEN}%s${NC}\n" "1. Install ImunifyAV Standalone (Free)"
+    printf "${GREEN}%s${NC}\n" "2. Scan Malware + Bao cao Telegram"
+    printf "${GREEN}%s${NC}\n" "3. Xem danh sach file nhiem (ImunifyAV)"
+    printf "${GREEN}%s${NC}\n" "4. Bat/Tat lich quet tu dong (Cron)"
+    printf "${GREEN}%s${NC}\n" "5. Cau hinh / Test Telegram canh bao"
+    printf "${GREEN}%s${NC}\n" "6. Install ClamAV (CLI on-demand)"
+    printf "${GREEN}%s${NC}\n" "7. Uninstall AV"
+    printf "${GREEN}%s${NC}\n" "0. Quay lai"
+    printf "${GREEN}%s${NC}\n" "========================================="
 
-if [[ -z "${action}" || "${action}" == "cancel" ]]; then
-    clear
-    printf "${RED}%s${NC}\n" "${lang_cancel_action}"
-elif [ "${action}" == "uninstall" ]; then
-    _select_av
-    if [[ -z "${av}" || "${av}" == "cancel" ]]; then
-        clear
-        printf "${RED}%s${NC}\n" "${lang_cancel_action}"
-    else
-        _uninstall_av
-    fi
-elif [ "${action}" == "install_clamav" ]; then
-    _install_clamav
-elif [ "${action}" == "install_imav" ]; then
-    _install_imav
-else
-    _scan_malware
-fi
-
-menu_tools
+    read -r -p " ${SELECT_OPTION:-Nhap lua chon [0-7]:} " action || exit 0
+    case "${action}" in
+        1) _install_imav ;;
+        2) _scan_malware ;;
+        3) _list_malicious ;;
+        4) _manage_imav_cron ;;
+        5) _config_imav_telegram ;;
+        6) _install_clamav ;;
+        7) _uninstall_av ;;
+        0) break ;;
+        "") continue ;;
+        *) printf "%s\n" "${RED}${WRONG_OPTION:-Lua chon khong chinh xac.}${NC}" ;;
+    esac
+done
