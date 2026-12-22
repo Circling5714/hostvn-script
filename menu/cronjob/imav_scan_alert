@@ -235,10 +235,6 @@ if [[ ${TEST_TELEGRAM} -eq 1 ]]; then
     fi
 fi
 
-mkdir -p /var/lock
-exec 9>/var/lock/hostvn_imav_scan.lock
-flock -n 9 || { echo "Another scan is running"; exit 0; }
-
 _db_auth_init() {
     DB_CLIENT=""
     if command -v mariadb >/dev/null 2>&1; then
@@ -275,8 +271,14 @@ _db_auth_init() {
     return 0
 }
 
+_find_wp_users_table() {
+    local db="$1"
+    "${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+        "SELECT u.TABLE_NAME FROM information_schema.TABLES u INNER JOIN information_schema.TABLES um ON um.TABLE_SCHEMA = u.TABLE_SCHEMA AND um.TABLE_NAME = CONCAT(LEFT(u.TABLE_NAME, CHAR_LENGTH(u.TABLE_NAME) - 5), 'usermeta') INNER JOIN information_schema.TABLES p ON p.TABLE_SCHEMA = u.TABLE_SCHEMA AND p.TABLE_NAME = CONCAT(LEFT(u.TABLE_NAME, CHAR_LENGTH(u.TABLE_NAME) - 5), 'posts') WHERE u.TABLE_SCHEMA = '${db}' AND u.TABLE_NAME LIKE '%\\_users' LIMIT 1;" 2>&1
+}
+
 # --------------------------------------------------------------------------- #
-# Mode: --init-baseline (never pings heartbeat)
+# Mode: --init-baseline (skips scan lock, never pings heartbeat)
 # --------------------------------------------------------------------------- #
 if [[ ${INIT_BASELINE} -eq 1 ]]; then
     if ! _db_auth_init; then
@@ -300,8 +302,7 @@ if [[ ${INIT_BASELINE} -eq 1 ]]; then
 
         q_out=""
         q_rc=0
-        q_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='${db}' AND TABLE_NAME LIKE '%\\_users' LIMIT 1;" 2>&1) || q_rc=$?
+        q_out=$(_find_wp_users_table "${db}") || q_rc=$?
         if [[ ${q_rc} -ne 0 ]]; then
             echo "Loi truy van information_schema cho ${d} (${db}): ${q_out}" >&2
             exit 1
@@ -381,6 +382,10 @@ PY
     echo "Da luu baseline tai: ${BASELINE_FILE} (chmod 600)"
     exit 0
 fi
+
+mkdir -p /var/lock
+exec 9>/var/lock/hostvn_imav_scan.lock
+flock -n 9 || { echo "Another scan is running"; exit 0; }
 
 _imav_is_scanning() {
     local status_json="" list_json="" st_rc=0 ls_rc=0
@@ -742,8 +747,7 @@ PY
 
             q_out=""
             q_rc=0
-            q_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='${db}' AND TABLE_NAME LIKE '%\\_users' LIMIT 1;" 2>&1) || q_rc=$?
+            q_out=$(_find_wp_users_table "${db}") || q_rc=$?
             if [[ ${q_rc} -ne 0 ]]; then
                 SCAN_ERRORS=$((SCAN_ERRORS + 1))
                 ERR_LINES+=("- [${d}] Loi truy van information_schema (${db}): ${q_out}")
