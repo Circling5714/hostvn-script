@@ -372,11 +372,18 @@ _av_count_eligible_sites() {
 
 _av_write_scan_conf() {
     local bsize="$1"
+    local cur_wave=""
+    if [[ -r "${IMAV_SCAN_CONF}" ]]; then
+        cur_wave=$(_av_read_conf_val "${IMAV_SCAN_CONF}" "WAVE_SIZE" || true)
+    fi
     local tmp_conf
     tmp_conf=$(umask 077 && mktemp /var/hostvn/.imav_scan.XXXXXX) || return 1
     if ! printf 'BATCH_SIZE=%s\n' "${bsize}" > "${tmp_conf}"; then
         rm -f "${tmp_conf}"
         return 1
+    fi
+    if [[ -n "${cur_wave}" && "${cur_wave}" =~ ^[0-9]+$ ]] && [[ $((10#${cur_wave})) -ge 1 ]]; then
+        printf 'WAVE_SIZE=%s\n' "$((10#${cur_wave}))" >> "${tmp_conf}" || { rm -f "${tmp_conf}"; return 1; }
     fi
     if ! chmod 600 "${tmp_conf}" || ! mv -f "${tmp_conf}" "${IMAV_SCAN_CONF}"; then
         rm -f "${tmp_conf}"
@@ -386,13 +393,16 @@ _av_write_scan_conf() {
 }
 
 _manage_imav_cron() {
-    local cur_cron cur_batch eligible_cnt cycle_days
+    local cur_cron cur_batch cur_wave eligible_cnt cycle_days
     cur_cron=$(crontab -l 2>/dev/null | grep 'imav_scan_alert' || true)
     cur_batch=10
+    cur_wave=2
     if [[ -r "${IMAV_SCAN_CONF}" ]]; then
-        local cb
+        local cb cw
         cb=$(_av_read_conf_val "${IMAV_SCAN_CONF}" "BATCH_SIZE" || true)
         [[ "${cb}" =~ ^[0-9]+$ ]] && cur_batch=$((10#${cb}))
+        cw=$(_av_read_conf_val "${IMAV_SCAN_CONF}" "WAVE_SIZE" || true)
+        [[ "${cw}" =~ ^[0-9]+$ ]] && [[ $((10#${cw})) -ge 1 ]] && cur_wave=$((10#${cw}))
     fi
     eligible_cnt=$(_av_count_eligible_sites)
     if [[ ${eligible_cnt} -le 0 || ${cur_batch} -eq 0 || ${cur_batch} -ge ${eligible_cnt} ]]; then
@@ -408,8 +418,8 @@ _manage_imav_cron() {
     else
         printf "%s\n" "${YELLOW}Trang thai: DANG TAT${NC}"
     fi
-    printf "So site hop le: %d | BATCH_SIZE: %d (0 = tat ca) | Chu ky day du: ~%d ngay\n" \
-        "${eligible_cnt}" "${cur_batch}" "${cycle_days}"
+    printf "So site hop le: %d | BATCH_SIZE: %d site/ngay (0 = tat ca) | WAVE_SIZE: %d site/dot | Chu ky day du: ~%d ngay\n" \
+        "${eligible_cnt}" "${cur_batch}" "${cur_wave}" "${cycle_days}"
     echo
     printf "%s\n" "1. Bat / Doi lich quet tu dong (mac dinh: 0 3 * * *)"
     printf "%s\n" "2. Tat lich quet tu dong"
@@ -679,9 +689,11 @@ PY
 
     local cpus n_par
     cpus=$(nproc 2>/dev/null || echo 2)
-    n_par=$((cpus / 2))
-    [[ ${n_par} -lt 1 ]] && n_par=1
-    [[ ${n_par} -gt 4 ]] && n_par=4
+    if [[ ${cpus} -lt 2 ]]; then
+        n_par=1
+    else
+        n_par=2
+    fi
 
     local payload
     payload="{\"MALWARE_SCANNING\":{\"parallel_scans_limit\":${n_par},\"default_action\":\"notify\"},\"MALWARE_SCAN_SCHEDULE\":{\"interval\":\"none\"}}"

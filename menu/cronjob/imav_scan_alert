@@ -28,6 +28,7 @@ TEST_TELEGRAM=0
 INIT_BASELINE=0
 SCAN_ALL=0
 BATCH_CLI=""
+WAVE_CLI=""
 SCAN_PATH=""
 
 DB_CLIENT=""
@@ -67,7 +68,7 @@ trap _cleanup EXIT
 
 _usage() {
     cat <<'EOF'
-Usage: imav_scan_alert [--manual] [--no-scan] [--db-only] [--test-telegram] [--init-baseline] [--all] [--batch <N>] [--path <dir>]
+Usage: imav_scan_alert [--manual] [--no-scan] [--db-only] [--test-telegram] [--init-baseline] [--all] [--batch <N>] [--wave <N>] [--path <dir>]
 EOF
 }
 
@@ -109,6 +110,18 @@ while [[ $# -gt 0 ]]; do
             BATCH_CLI="${1#--batch=}"
             shift
             ;;
+        --wave)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "Error: --wave requires a positive integer argument" >&2
+                exit 1
+            fi
+            WAVE_CLI="$2"
+            shift 2
+            ;;
+        --wave=*)
+            WAVE_CLI="${1#--wave=}"
+            shift
+            ;;
         --path)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
                 echo "Error: --path requires a directory argument" >&2
@@ -139,6 +152,18 @@ if [[ -n "${BATCH_CLI}" ]]; then
         exit 1
     fi
     BATCH_CLI=$((10#${BATCH_CLI}))
+fi
+
+if [[ -n "${WAVE_CLI}" ]]; then
+    if [[ ! "${WAVE_CLI}" =~ ^[0-9]+$ ]]; then
+        echo "Error: Invalid --wave value: ${WAVE_CLI}" >&2
+        exit 1
+    fi
+    WAVE_CLI=$((10#${WAVE_CLI}))
+    if [[ ${WAVE_CLI} -lt 1 ]]; then
+        echo "Error: --wave must be >= 1" >&2
+        exit 1
+    fi
 fi
 
 if [[ -n "${SCAN_PATH}" ]]; then
@@ -650,8 +675,9 @@ if [[ -r "${IMAV_TG_CONF}" ]]; then
     fi
 fi
 
-# Resolve BATCH_SIZE (default 10; 0 = all)
+# Resolve BATCH_SIZE (default 10; 0 = all) and WAVE_SIZE (default 2; >= 1)
 BATCH_SIZE=10
+WAVE_SIZE=2
 if [[ -r "${SCAN_CONF_FILE}" ]]; then
     conf_batch=$(_read_conf_val "${SCAN_CONF_FILE}" "BATCH_SIZE" || true)
     if [[ -n "${conf_batch}" ]]; then
@@ -662,9 +688,21 @@ if [[ -r "${SCAN_CONF_FILE}" ]]; then
             ERR_LINES+=("- BATCH_SIZE trong ${SCAN_CONF_FILE} khong hop le (${conf_batch}); tam dung mac dinh 10.")
         fi
     fi
+    conf_wave=$(_read_conf_val "${SCAN_CONF_FILE}" "WAVE_SIZE" || true)
+    if [[ -n "${conf_wave}" ]]; then
+        if [[ "${conf_wave}" =~ ^[0-9]+$ ]] && [[ $((10#${conf_wave})) -ge 1 ]]; then
+            WAVE_SIZE=$((10#${conf_wave}))
+        else
+            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+            ERR_LINES+=("- WAVE_SIZE trong ${SCAN_CONF_FILE} khong hop le (${conf_wave}); tam dung mac dinh 2.")
+        fi
+    fi
 fi
 if [[ -n "${BATCH_CLI}" ]]; then
     BATCH_SIZE="${BATCH_CLI}"
+fi
+if [[ -n "${WAVE_CLI}" ]]; then
+    WAVE_SIZE="${WAVE_CLI}"
 fi
 if [[ ${SCAN_ALL} -eq 1 ]]; then
     BATCH_SIZE=0
@@ -682,6 +720,8 @@ if [[ ${DB_ONLY} -eq 0 ]]; then
             ALL_TARGETS=()
             TARGETS=()
             STATE_CORRUPT=0
+            DAILY_CAP_HIT=0
+            DONE_TODAY=0
 
             if [[ -n "${SCAN_PATH}" ]]; then
                 TARGETS=("${SCAN_PATH}")
@@ -742,11 +782,15 @@ PY
                         fi
                     fi
 
+                    today_start_ts=$(date -d 'today 00:00:00' +%s 2>/dev/null || echo 0)
+                    sel_meta=""
                     sel_rc=0
-                    python3 - "${all_targets_file}" "${state_valid_path}" "${BATCH_SIZE}" "${selected_targets_file}" <<'PY' || sel_rc=$?
+                    sel_meta=$(python3 - "${all_targets_file}" "${state_valid_path}" "${BATCH_SIZE}" "${SCAN_ALL}" "${today_start_ts}" "${selected_targets_file}" <<'PY'
 import json, sys
 
-all_path, state_path, batch_size, out_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+all_path, state_path, batch_size, scan_all, today_ts, out_path = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6]
+)
 with open(all_path, "r", encoding="utf-8") as fh:
     eligible = sorted({ln.strip() for ln in fh if ln.strip()})
 
@@ -756,28 +800,47 @@ if state_path:
         obj = json.load(fh)
     state_sites = obj.get("sites") or {}
 
+done_today = 0
+for p in eligible:
+    entry = state_sites.get(p)
+    ts = int(entry.get("last_success_ts", 0)) if isinstance(entry, dict) else 0
+    if today_ts > 0 and ts >= today_ts:
+        done_today += 1
+
 def sort_key(p):
     entry = state_sites.get(p)
     ts = int(entry.get("last_success_ts", 0)) if isinstance(entry, dict) else 0
     return (ts, p)
 
 ordered = sorted(eligible, key=sort_key)
-if batch_size == 0 or batch_size >= len(ordered):
-    chosen = ordered
+if batch_size > 0 and scan_all == 0:
+    remaining = max(0, batch_size - done_today)
+    chosen = ordered[:remaining]
 else:
-    chosen = ordered[:batch_size]
+    remaining = len(ordered)
+    chosen = ordered
 
 with open(out_path, "w", encoding="utf-8") as fh:
     for p in chosen:
         fh.write(p + "\n")
+
+print(f"DONE_TODAY={done_today} REMAINING={remaining}")
 PY
-                    if [[ ${sel_rc} -ne 0 ]]; then
+) || sel_rc=$?
+                    if [[ ${sel_rc} -ne 0 || ! "${sel_meta}" =~ ^DONE_TODAY=([0-9]+)[[:space:]]+REMAINING=([0-9]+)$ ]]; then
                         SCAN_ERRORS=$((SCAN_ERRORS + 1))
                         ERR_LINES+=("- Loi chon lo website de quet (exit ${sel_rc}).")
                     else
-                        while IFS= read -r stgt; do
-                            [[ -n "${stgt}" ]] && TARGETS+=("${stgt}")
-                        done < "${selected_targets_file}"
+                        DONE_TODAY="${BASH_REMATCH[1]}"
+                        sel_rem="${BASH_REMATCH[2]}"
+                        if [[ ${BATCH_SIZE} -gt 0 && ${SCAN_ALL} -eq 0 && ${sel_rem} -eq 0 ]]; then
+                            DAILY_CAP_HIT=1
+                            COVERAGE_SECTION="[Pham vi quet] Da dat gioi han toi da ${BATCH_SIZE} site/ngay (hom nay da quet ${DONE_TODAY} site)."
+                        else
+                            while IFS= read -r stgt; do
+                                [[ -n "${stgt}" ]] && TARGETS+=("${stgt}")
+                            done < "${selected_targets_file}"
+                        fi
                     fi
                 fi
             fi
@@ -834,22 +897,40 @@ PY
             fi
 
             if [[ ${#TARGETS[@]} -gt 0 && ${skip_enqueue} -eq 0 ]]; then
-                scan_start_ts=$(date +%s)
-                scanids_file="${WORK_TMP}/started_scanids.txt"
-                targets_file="${WORK_TMP}/targets.txt"
-                : > "${scanids_file}"
-                : > "${targets_file}"
-                chmod 600 "${scanids_file}" "${targets_file}"
+                timeout_sec="${IMAV_SCAN_TIMEOUT:-3600}"
+                global_elapsed=0
+                stop_waves=0
+                w_idx=0
+                total_sel=${#TARGETS[@]}
 
-                started_any=0
-                for target in "${TARGETS[@]}"; do
-                    printf '%s\n' "${target}" >> "${targets_file}"
-                    start_out="${WORK_TMP}/start_out.json"
-                    : > "${start_out}"
-                    chmod 600 "${start_out}"
-                    if imunify-antivirus malware on-demand start --path="${target}" --json >"${start_out}" 2>/dev/null; then
-                        started_any=1
-                        sid=$(python3 - "${start_out}" <<'PY' 2>/dev/null || true
+                while [[ ${w_idx} -lt ${total_sel} && ${stop_waves} -eq 0 ]]; do
+                    if [[ ${global_elapsed} -ge ${timeout_sec} ]]; then
+                        SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                        ERR_LINES+=("- Het thoi gian cho quet ImunifyAV (${timeout_sec}s); dung cac dot tiep theo.")
+                        break
+                    fi
+
+                    wave_targets=("${TARGETS[@]:w_idx:WAVE_SIZE}")
+                    w_idx=$((w_idx + WAVE_SIZE))
+
+                    wave_start_ts=$(date +%s)
+                    wave_scanids_file="${WORK_TMP}/wave_scanids.txt"
+                    wave_targets_file="${WORK_TMP}/wave_targets.txt"
+                    wave_clean_file="${WORK_TMP}/wave_clean.txt"
+                    : > "${wave_scanids_file}"
+                    : > "${wave_targets_file}"
+                    : > "${wave_clean_file}"
+                    chmod 600 "${wave_scanids_file}" "${wave_targets_file}" "${wave_clean_file}"
+
+                    wave_started=0
+                    for target in "${wave_targets[@]}"; do
+                        printf '%s\n' "${target}" >> "${wave_targets_file}"
+                        start_out="${WORK_TMP}/start_out.json"
+                        : > "${start_out}"
+                        chmod 600 "${start_out}"
+                        if imunify-antivirus malware on-demand start --path="${target}" --json >"${start_out}" 2>/dev/null; then
+                            wave_started=1
+                            sid=$(python3 - "${start_out}" <<'PY' 2>/dev/null || true
 import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8", errors="ignore") as fh:
@@ -870,67 +951,68 @@ if isinstance(obj, dict):
                     raise SystemExit(0)
 PY
 )
-                        [[ -n "${sid}" ]] && printf '%s\n' "${sid}" >> "${scanids_file}"
-                    elif imunify-antivirus malware on-demand start --path="${target}" >/dev/null 2>&1; then
-                        started_any=1
-                    else
-                        SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                        ERR_LINES+=("- Khong the khoi chay quet ImunifyAV cho: ${target}")
-                    fi
-                done
-
-                if [[ ${started_any} -eq 1 ]]; then
-                    timeout_sec="${IMAV_SCAN_TIMEOUT:-3600}"
-                    elapsed=0
-                    idle_streak=0
-                    unknown_streak=0
-                    wait_ok=0
-                    sleep 2
-                    while true; do
-                        poll_rc=0
-                        _imav_is_scanning || poll_rc=$?
-                        if [[ ${poll_rc} -eq 0 ]]; then
-                            idle_streak=0
-                            unknown_streak=0
-                        elif [[ ${poll_rc} -eq 1 ]]; then
-                            unknown_streak=0
-                            idle_streak=$((idle_streak + 1))
-                            if [[ ${idle_streak} -ge 2 ]]; then
-                                wait_ok=1
-                                break
-                            fi
-                            sleep 3
-                            elapsed=$((elapsed + 3))
-                            continue
+                            [[ -n "${sid}" ]] && printf '%s\n' "${sid}" >> "${wave_scanids_file}"
+                        elif imunify-antivirus malware on-demand start --path="${target}" >/dev/null 2>&1; then
+                            wave_started=1
                         else
-                            idle_streak=0
-                            unknown_streak=$((unknown_streak + 1))
-                            if [[ ${unknown_streak} -ge 3 ]]; then
-                                SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                                ERR_LINES+=("- Khong the doc trang thai hang doi ImunifyAV sau 3 lan thu lien tiep.")
-                                break
-                            fi
-                        fi
-                        if [[ ${elapsed} -ge ${timeout_sec} ]]; then
                             SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                            ERR_LINES+=("- Het thoi gian cho quet ImunifyAV (${timeout_sec}s).")
-                            break
+                            ERR_LINES+=("- Khong the khoi chay quet ImunifyAV cho: ${target}")
                         fi
-                        sleep 5
-                        elapsed=$((elapsed + 5))
                     done
 
-                    if [[ ${wait_ok} -eq 1 ]]; then
-                        done_json="${WORK_TMP}/ondemand_done.json"
-                        : > "${done_json}"
-                        chmod 600 "${done_json}"
-                        if ! imunify-antivirus malware on-demand list --limit 100 --json >"${done_json}" 2>/dev/null; then
-                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                            ERR_LINES+=("- Khong the doc danh sach ket qua job on-demand ImunifyAV.")
-                        else
-                            job_check_out=""
-                            job_check_rc=0
-                            job_check_out=$(python3 - "${done_json}" "${scanids_file}" "${targets_file}" "${scan_start_ts}" "${clean_targets_file}" <<'PY'
+                    if [[ ${wave_started} -eq 1 ]]; then
+                        idle_streak=0
+                        unknown_streak=0
+                        wave_wait_ok=0
+                        sleep 2
+                        global_elapsed=$((global_elapsed + 2))
+                        while true; do
+                            poll_rc=0
+                            _imav_is_scanning || poll_rc=$?
+                            if [[ ${poll_rc} -eq 0 ]]; then
+                                idle_streak=0
+                                unknown_streak=0
+                            elif [[ ${poll_rc} -eq 1 ]]; then
+                                unknown_streak=0
+                                idle_streak=$((idle_streak + 1))
+                                if [[ ${idle_streak} -ge 2 ]]; then
+                                    wave_wait_ok=1
+                                    break
+                                fi
+                                sleep 3
+                                global_elapsed=$((global_elapsed + 3))
+                                continue
+                            else
+                                idle_streak=0
+                                unknown_streak=$((unknown_streak + 1))
+                                if [[ ${unknown_streak} -ge 3 ]]; then
+                                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                                    ERR_LINES+=("- Khong the doc trang thai hang doi ImunifyAV sau 3 lan thu lien tiep.")
+                                    stop_waves=1
+                                    break
+                                fi
+                            fi
+                            if [[ ${global_elapsed} -ge ${timeout_sec} ]]; then
+                                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                                ERR_LINES+=("- Het thoi gian cho quet ImunifyAV (${timeout_sec}s).")
+                                stop_waves=1
+                                break
+                            fi
+                            sleep 5
+                            global_elapsed=$((global_elapsed + 5))
+                        done
+
+                        if [[ ${wave_wait_ok} -eq 1 ]]; then
+                            done_json="${WORK_TMP}/ondemand_done.json"
+                            : > "${done_json}"
+                            chmod 600 "${done_json}"
+                            if ! imunify-antivirus malware on-demand list --limit 100 --json >"${done_json}" 2>/dev/null; then
+                                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                                ERR_LINES+=("- Khong the doc danh sach ket qua job on-demand ImunifyAV.")
+                            else
+                                job_check_out=""
+                                job_check_rc=0
+                                job_check_out=$(python3 - "${done_json}" "${wave_scanids_file}" "${wave_targets_file}" "${wave_start_ts}" "${wave_clean_file}" <<'PY'
 import json, sys
 
 done_path, sids_path, targets_path, start_ts, clean_out = (
@@ -1006,24 +1088,28 @@ if errs:
 sys.exit(0)
 PY
 ) || job_check_rc=$?
-                            if [[ ${job_check_rc} -ne 0 ]]; then
-                                SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                                if [[ -n "${job_check_out}" ]]; then
-                                    while IFS= read -r jline; do
-                                        [[ -z "${jline}" ]] && continue
-                                        ERR_LINES+=("- ${jline#JOB_ERR: }")
-                                    done <<< "${job_check_out}"
-                                else
-                                    ERR_LINES+=("- Kiem tra ket qua job on-demand ImunifyAV that bai (exit ${job_check_rc}).")
+                                if [[ -s "${wave_clean_file}" ]]; then
+                                    cat "${wave_clean_file}" >> "${clean_targets_file}"
+                                fi
+                                if [[ ${job_check_rc} -ne 0 ]]; then
+                                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                                    if [[ -n "${job_check_out}" ]]; then
+                                        while IFS= read -r jline; do
+                                            [[ -z "${jline}" ]] && continue
+                                            ERR_LINES+=("- ${jline#JOB_ERR: }")
+                                        done <<< "${job_check_out}"
+                                    else
+                                        ERR_LINES+=("- Kiem tra ket qua job on-demand ImunifyAV that bai (exit ${job_check_rc}).")
+                                    fi
                                 fi
                             fi
                         fi
                     fi
-                fi
+                done
             fi
 
             # Update rotation state, compute staleness guard & coverage report (full/batch mode only, never --path)
-            if [[ -z "${SCAN_PATH}" && ${#ALL_TARGETS[@]} -gt 0 ]]; then
+            if [[ -z "${SCAN_PATH}" && ${#ALL_TARGETS[@]} -gt 0 && ${DAILY_CAP_HIT} -eq 0 ]]; then
                 now_ts=$(date +%s)
                 state_next_file="${WORK_TMP}/state_next.json"
                 cov_out_file="${WORK_TMP}/coverage_out.txt"
@@ -1032,14 +1118,15 @@ PY
                 chmod 600 "${state_next_file}" "${cov_out_file}"
 
                 upd_rc=0
-                python3 - "${all_targets_file}" "${selected_targets_file}" "${clean_targets_file}" "${state_valid_path}" "${BATCH_SIZE}" "${now_ts}" "${state_next_file}" "${cov_out_file}" <<'PY' || upd_rc=$?
+                python3 - "${all_targets_file}" "${selected_targets_file}" "${clean_targets_file}" "${state_valid_path}" "${BATCH_SIZE}" "${WAVE_SIZE}" "${now_ts}" "${state_next_file}" "${cov_out_file}" <<'PY' || upd_rc=$?
 import json, math, sys
 
 (
     all_path, sel_path, clean_path, state_path,
-    batch_size_str, now_ts_str, out_state_path, out_cov_path
-) = sys.argv[1:9]
+    batch_size_str, wave_size_str, now_ts_str, out_state_path, out_cov_path
+) = sys.argv[1:10]
 batch_size = int(batch_size_str)
+wave_size = int(wave_size_str)
 now_ts = int(now_ts_str)
 
 with open(all_path, "r", encoding="utf-8") as fh:
@@ -1108,7 +1195,7 @@ if stale:
     lines.append(f"STALE_ERR: Co {len(stale)} site qua han quet (nguong {stale_limit} ngay): " + ", ".join(top5))
 
 lines.append(
-    f"COV_LINE: [Pham vi quet] Hom nay: {len(selected)}/{total_sites} site (batch={batch_label}). "
+    f"COV_LINE: [Pham vi quet] Hom nay: {len(selected)}/{total_sites} site (batch={batch_label}/ngay, dot={wave_size} site). "
     f"Chu ky day du: ~{cycle_days} ngay. Site cu nhat chua quet lai: {oldest_dom} ({oldest_str})."
 )
 for p in selected:
