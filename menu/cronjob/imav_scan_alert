@@ -18,12 +18,16 @@ export PATH
 BASELINE_FILE="/var/hostvn/.imav_admin_baseline.json"
 IMAV_TG_CONF="/var/hostvn/.imav_telegram.conf"
 MAIN_TG_CONF="/var/hostvn/.telegram_bot.conf"
+SCAN_STATE_FILE="/var/hostvn/.imav_scan_state.json"
+SCAN_CONF_FILE="/var/hostvn/.imav_scan.conf"
 
 MANUAL=0
 NO_SCAN=0
 DB_ONLY=0
 TEST_TELEGRAM=0
 INIT_BASELINE=0
+SCAN_ALL=0
+BATCH_CLI=""
 SCAN_PATH=""
 
 DB_CLIENT=""
@@ -31,6 +35,7 @@ DB_AUTH=()
 DB_AUTH_FILE=""
 WORK_TMP=""
 TMP_BASELINE_FILE=""
+TMP_STATE_FILE=""
 
 TG_TOKEN=""
 TG_CHAT_IDS=""
@@ -49,6 +54,10 @@ _cleanup() {
         rm -f "${TMP_BASELINE_FILE}"
         TMP_BASELINE_FILE=""
     fi
+    if [[ -n "${TMP_STATE_FILE:-}" ]]; then
+        rm -f "${TMP_STATE_FILE}"
+        TMP_STATE_FILE=""
+    fi
     if [[ -n "${WORK_TMP:-}" && "${WORK_TMP}" == /tmp/hostvn_imav_work.* && -d "${WORK_TMP}" ]]; then
         rm -rf "${WORK_TMP:?}"
         WORK_TMP=""
@@ -58,7 +67,7 @@ trap _cleanup EXIT
 
 _usage() {
     cat <<'EOF'
-Usage: imav_scan_alert [--manual] [--no-scan] [--db-only] [--test-telegram] [--init-baseline] [--path <dir>]
+Usage: imav_scan_alert [--manual] [--no-scan] [--db-only] [--test-telegram] [--init-baseline] [--all] [--batch <N>] [--path <dir>]
 EOF
 }
 
@@ -84,6 +93,22 @@ while [[ $# -gt 0 ]]; do
             INIT_BASELINE=1
             shift
             ;;
+        --all)
+            SCAN_ALL=1
+            shift
+            ;;
+        --batch)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "Error: --batch requires a non-negative integer argument" >&2
+                exit 1
+            fi
+            BATCH_CLI="$2"
+            shift 2
+            ;;
+        --batch=*)
+            BATCH_CLI="${1#--batch=}"
+            shift
+            ;;
         --path)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
                 echo "Error: --path requires a directory argument" >&2
@@ -107,6 +132,14 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "${BATCH_CLI}" ]]; then
+    if [[ ! "${BATCH_CLI}" =~ ^[0-9]+$ ]]; then
+        echo "Error: Invalid --batch value: ${BATCH_CLI}" >&2
+        exit 1
+    fi
+    BATCH_CLI=$((10#${BATCH_CLI}))
+fi
 
 if [[ -n "${SCAN_PATH}" ]]; then
     if [[ "${SCAN_PATH}" == *..* || ! -d "${SCAN_PATH}" ]]; then
@@ -602,6 +635,7 @@ PY
     return ${py_rc}
 }
 
+COVERAGE_SECTION=""
 IMAV_SECTION=""
 DB_SECTION=""
 ERR_LINES=()
@@ -616,8 +650,28 @@ if [[ -r "${IMAV_TG_CONF}" ]]; then
     fi
 fi
 
+# Resolve BATCH_SIZE (default 10; 0 = all)
+BATCH_SIZE=10
+if [[ -r "${SCAN_CONF_FILE}" ]]; then
+    conf_batch=$(_read_conf_val "${SCAN_CONF_FILE}" "BATCH_SIZE" || true)
+    if [[ -n "${conf_batch}" ]]; then
+        if [[ "${conf_batch}" =~ ^[0-9]+$ ]]; then
+            BATCH_SIZE=$((10#${conf_batch}))
+        else
+            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+            ERR_LINES+=("- BATCH_SIZE trong ${SCAN_CONF_FILE} khong hop le (${conf_batch}); tam dung mac dinh 10.")
+        fi
+    fi
+fi
+if [[ -n "${BATCH_CLI}" ]]; then
+    BATCH_SIZE="${BATCH_CLI}"
+fi
+if [[ ${SCAN_ALL} -eq 1 ]]; then
+    BATCH_SIZE=0
+fi
+
 # --------------------------------------------------------------------------- #
-# Part 1: ImunifyAV Scan & Malicious List (paginated, file-backed)
+# Part 1: ImunifyAV Scan (batch rotation) & Malicious List (paginated)
 # --------------------------------------------------------------------------- #
 if [[ ${DB_ONLY} -eq 0 ]]; then
     if ! command -v imunify-antivirus >/dev/null 2>&1; then
@@ -625,7 +679,10 @@ if [[ ${DB_ONLY} -eq 0 ]]; then
         ERR_LINES+=("- ImunifyAV (imunify-antivirus) chua duoc cai dat.")
     else
         if [[ ${NO_SCAN} -eq 0 ]]; then
+            ALL_TARGETS=()
             TARGETS=()
+            STATE_CORRUPT=0
+
             if [[ -n "${SCAN_PATH}" ]]; then
                 TARGETS=("${SCAN_PATH}")
             else
@@ -645,31 +702,154 @@ if [[ ${DB_ONLY} -eq 0 ]]; then
                         continue
                     fi
                     tdir="/home/${u}/${d}/public_html"
-                    [[ -d "${tdir}" ]] && TARGETS+=("${tdir}")
+                    [[ -d "${tdir}" ]] && ALL_TARGETS+=("${tdir}")
                 done
+
+                if [[ ${#ALL_TARGETS[@]} -eq 0 ]]; then
+                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                    ERR_LINES+=("- Khong tim thay thu muc website nao de quet (TARGETS rong).")
+                else
+                    all_targets_file="${WORK_TMP}/all_targets.txt"
+                    selected_targets_file="${WORK_TMP}/selected_targets.txt"
+                    : > "${all_targets_file}"
+                    : > "${selected_targets_file}"
+                    chmod 600 "${all_targets_file}" "${selected_targets_file}"
+                    for t in "${ALL_TARGETS[@]}"; do
+                        printf '%s\n' "${t}" >> "${all_targets_file}"
+                    done
+
+                    state_valid_path=""
+                    if [[ -e "${SCAN_STATE_FILE}" ]]; then
+                        if [[ -r "${SCAN_STATE_FILE}" ]] && python3 - "${SCAN_STATE_FILE}" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    obj = json.load(fh)
+assert isinstance(obj, dict) and obj.get("version") == 1
+sites = obj.get("sites")
+assert isinstance(sites, dict)
+for k, v in sites.items():
+    assert isinstance(k, str) and isinstance(v, dict)
+    int(v.get("last_success_ts", 0))
+    if "first_seen_ts" in v and v["first_seen_ts"] is not None:
+        int(v["first_seen_ts"])
+PY
+                        then
+                            state_valid_path="${SCAN_STATE_FILE}"
+                        else
+                            STATE_CORRUPT=1
+                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                            ERR_LINES+=("- File trang thai xoay vong bi hong hoac khong doc duoc (${SCAN_STATE_FILE}).")
+                        fi
+                    fi
+
+                    sel_rc=0
+                    python3 - "${all_targets_file}" "${state_valid_path}" "${BATCH_SIZE}" "${selected_targets_file}" <<'PY' || sel_rc=$?
+import json, sys
+
+all_path, state_path, batch_size, out_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+with open(all_path, "r", encoding="utf-8") as fh:
+    eligible = sorted({ln.strip() for ln in fh if ln.strip()})
+
+state_sites = {}
+if state_path:
+    with open(state_path, "r", encoding="utf-8") as fh:
+        obj = json.load(fh)
+    state_sites = obj.get("sites") or {}
+
+def sort_key(p):
+    entry = state_sites.get(p)
+    ts = int(entry.get("last_success_ts", 0)) if isinstance(entry, dict) else 0
+    return (ts, p)
+
+ordered = sorted(eligible, key=sort_key)
+if batch_size == 0 or batch_size >= len(ordered):
+    chosen = ordered
+else:
+    chosen = ordered[:batch_size]
+
+with open(out_path, "w", encoding="utf-8") as fh:
+    for p in chosen:
+        fh.write(p + "\n")
+PY
+                    if [[ ${sel_rc} -ne 0 ]]; then
+                        SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                        ERR_LINES+=("- Loi chon lo website de quet (exit ${sel_rc}).")
+                    else
+                        while IFS= read -r stgt; do
+                            [[ -n "${stgt}" ]] && TARGETS+=("${stgt}")
+                        done < "${selected_targets_file}"
+                    fi
+                fi
             fi
 
-            if [[ -z "${SCAN_PATH}" && ${#TARGETS[@]} -eq 0 ]]; then
-                SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                ERR_LINES+=("- Khong tim thay thu muc website nao de quet (TARGETS rong).")
+            clean_targets_file="${WORK_TMP}/clean_targets.txt"
+            : > "${clean_targets_file}"
+            chmod 600 "${clean_targets_file}"
+
+            skip_enqueue=0
+            if [[ ${#TARGETS[@]} -gt 0 ]]; then
+                pre_rc=0
+                _imav_is_scanning || pre_rc=$?
+                if [[ ${pre_rc} -eq 0 ]]; then
+                    prewait_sec="${IMAV_PREWAIT:-1800}"
+                    pre_elapsed=0
+                    pre_idle=0
+                    pre_unknown=0
+                    while true; do
+                        sleep 5
+                        pre_elapsed=$((pre_elapsed + 5))
+                        pre_rc=0
+                        _imav_is_scanning || pre_rc=$?
+                        if [[ ${pre_rc} -eq 0 ]]; then
+                            pre_idle=0
+                            pre_unknown=0
+                        elif [[ ${pre_rc} -eq 1 ]]; then
+                            pre_unknown=0
+                            pre_idle=$((pre_idle + 1))
+                            if [[ ${pre_idle} -ge 2 ]]; then
+                                break
+                            fi
+                        else
+                            pre_idle=0
+                            pre_unknown=$((pre_unknown + 1))
+                            if [[ ${pre_unknown} -ge 3 ]]; then
+                                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                                ERR_LINES+=("- Khong the kiem tra hang doi ImunifyAV truoc khi quet; bo qua enqueue.")
+                                skip_enqueue=1
+                                break
+                            fi
+                        fi
+                        if [[ ${pre_elapsed} -ge ${prewait_sec} ]]; then
+                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                            ERR_LINES+=("- Hang doi ImunifyAV van dang ban sau ${prewait_sec}s; bo qua enqueue de tranh chong job.")
+                            skip_enqueue=1
+                            break
+                        fi
+                    done
+                elif [[ ${pre_rc} -ne 1 ]]; then
+                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                    ERR_LINES+=("- Khong the doc trang thai hang doi ImunifyAV truoc khi quet; bo qua enqueue.")
+                    skip_enqueue=1
+                fi
             fi
 
-            scan_start_ts=$(date +%s)
-            scanids_file="${WORK_TMP}/started_scanids.txt"
-            targets_file="${WORK_TMP}/targets.txt"
-            : > "${scanids_file}"
-            : > "${targets_file}"
-            chmod 600 "${scanids_file}" "${targets_file}"
+            if [[ ${#TARGETS[@]} -gt 0 && ${skip_enqueue} -eq 0 ]]; then
+                scan_start_ts=$(date +%s)
+                scanids_file="${WORK_TMP}/started_scanids.txt"
+                targets_file="${WORK_TMP}/targets.txt"
+                : > "${scanids_file}"
+                : > "${targets_file}"
+                chmod 600 "${scanids_file}" "${targets_file}"
 
-            started_any=0
-            for target in "${TARGETS[@]}"; do
-                printf '%s\n' "${target}" >> "${targets_file}"
-                start_out="${WORK_TMP}/start_out.json"
-                : > "${start_out}"
-                chmod 600 "${start_out}"
-                if imunify-antivirus malware on-demand start --path="${target}" --json >"${start_out}" 2>/dev/null; then
-                    started_any=1
-                    sid=$(python3 - "${start_out}" <<'PY' 2>/dev/null || true
+                started_any=0
+                for target in "${TARGETS[@]}"; do
+                    printf '%s\n' "${target}" >> "${targets_file}"
+                    start_out="${WORK_TMP}/start_out.json"
+                    : > "${start_out}"
+                    chmod 600 "${start_out}"
+                    if imunify-antivirus malware on-demand start --path="${target}" --json >"${start_out}" 2>/dev/null; then
+                        started_any=1
+                        sid=$(python3 - "${start_out}" <<'PY' 2>/dev/null || true
 import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8", errors="ignore") as fh:
@@ -690,70 +870,72 @@ if isinstance(obj, dict):
                     raise SystemExit(0)
 PY
 )
-                    [[ -n "${sid}" ]] && printf '%s\n' "${sid}" >> "${scanids_file}"
-                elif imunify-antivirus malware on-demand start --path="${target}" >/dev/null 2>&1; then
-                    started_any=1
-                else
-                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                    ERR_LINES+=("- Khong the khoi chay quet ImunifyAV cho: ${target}")
-                fi
-            done
-
-            if [[ ${started_any} -eq 1 ]]; then
-                timeout_sec="${IMAV_SCAN_TIMEOUT:-3600}"
-                elapsed=0
-                idle_streak=0
-                unknown_streak=0
-                wait_ok=0
-                sleep 2
-                while true; do
-                    poll_rc=0
-                    _imav_is_scanning || poll_rc=$?
-                    if [[ ${poll_rc} -eq 0 ]]; then
-                        idle_streak=0
-                        unknown_streak=0
-                    elif [[ ${poll_rc} -eq 1 ]]; then
-                        unknown_streak=0
-                        idle_streak=$((idle_streak + 1))
-                        if [[ ${idle_streak} -ge 2 ]]; then
-                            wait_ok=1
-                            break
-                        fi
-                        sleep 3
-                        elapsed=$((elapsed + 3))
-                        continue
+                        [[ -n "${sid}" ]] && printf '%s\n' "${sid}" >> "${scanids_file}"
+                    elif imunify-antivirus malware on-demand start --path="${target}" >/dev/null 2>&1; then
+                        started_any=1
                     else
-                        idle_streak=0
-                        unknown_streak=$((unknown_streak + 1))
-                        if [[ ${unknown_streak} -ge 3 ]]; then
-                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                            ERR_LINES+=("- Khong the doc trang thai hang doi ImunifyAV sau 3 lan thu lien tiep.")
-                            break
-                        fi
-                    fi
-                    if [[ ${elapsed} -ge ${timeout_sec} ]]; then
                         SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                        ERR_LINES+=("- Het thoi gian cho quet ImunifyAV (${timeout_sec}s).")
-                        break
+                        ERR_LINES+=("- Khong the khoi chay quet ImunifyAV cho: ${target}")
                     fi
-                    sleep 5
-                    elapsed=$((elapsed + 5))
                 done
 
-                if [[ ${wait_ok} -eq 1 ]]; then
-                    done_json="${WORK_TMP}/ondemand_done.json"
-                    : > "${done_json}"
-                    chmod 600 "${done_json}"
-                    if ! imunify-antivirus malware on-demand list --limit 100 --json >"${done_json}" 2>/dev/null; then
-                        SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                        ERR_LINES+=("- Khong the doc danh sach ket qua job on-demand ImunifyAV.")
-                    else
-                        job_check_out=""
-                        job_check_rc=0
-                        job_check_out=$(python3 - "${done_json}" "${scanids_file}" "${targets_file}" "${scan_start_ts}" <<'PY'
+                if [[ ${started_any} -eq 1 ]]; then
+                    timeout_sec="${IMAV_SCAN_TIMEOUT:-3600}"
+                    elapsed=0
+                    idle_streak=0
+                    unknown_streak=0
+                    wait_ok=0
+                    sleep 2
+                    while true; do
+                        poll_rc=0
+                        _imav_is_scanning || poll_rc=$?
+                        if [[ ${poll_rc} -eq 0 ]]; then
+                            idle_streak=0
+                            unknown_streak=0
+                        elif [[ ${poll_rc} -eq 1 ]]; then
+                            unknown_streak=0
+                            idle_streak=$((idle_streak + 1))
+                            if [[ ${idle_streak} -ge 2 ]]; then
+                                wait_ok=1
+                                break
+                            fi
+                            sleep 3
+                            elapsed=$((elapsed + 3))
+                            continue
+                        else
+                            idle_streak=0
+                            unknown_streak=$((unknown_streak + 1))
+                            if [[ ${unknown_streak} -ge 3 ]]; then
+                                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                                ERR_LINES+=("- Khong the doc trang thai hang doi ImunifyAV sau 3 lan thu lien tiep.")
+                                break
+                            fi
+                        fi
+                        if [[ ${elapsed} -ge ${timeout_sec} ]]; then
+                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                            ERR_LINES+=("- Het thoi gian cho quet ImunifyAV (${timeout_sec}s).")
+                            break
+                        fi
+                        sleep 5
+                        elapsed=$((elapsed + 5))
+                    done
+
+                    if [[ ${wait_ok} -eq 1 ]]; then
+                        done_json="${WORK_TMP}/ondemand_done.json"
+                        : > "${done_json}"
+                        chmod 600 "${done_json}"
+                        if ! imunify-antivirus malware on-demand list --limit 100 --json >"${done_json}" 2>/dev/null; then
+                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                            ERR_LINES+=("- Khong the doc danh sach ket qua job on-demand ImunifyAV.")
+                        else
+                            job_check_out=""
+                            job_check_rc=0
+                            job_check_out=$(python3 - "${done_json}" "${scanids_file}" "${targets_file}" "${scan_start_ts}" "${clean_targets_file}" <<'PY'
 import json, sys
 
-done_path, sids_path, targets_path, start_ts = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+done_path, sids_path, targets_path, start_ts, clean_out = (
+    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+)
 
 try:
     with open(done_path, "r", encoding="utf-8", errors="ignore") as fh:
@@ -796,21 +978,27 @@ for it in items:
     elif created >= start_ts - 5 and (not targets or path in targets):
         matched.append(it)
 
-clean_ok = 0
+clean_paths = set()
 errs = []
 for it in matched:
-    path = str(it.get("path") or it.get("scanid") or "unknown")
+    path = str(it.get("path") or "").rstrip("/")
+    label = path or str(it.get("scanid") or "unknown")
     st = str(it.get("scan_status") or it.get("status") or "unknown").lower()
     err = it.get("error")
     err_str = "" if err is None else str(err).strip()
     if err_str or st not in ok_statuses:
-        errs.append(f"JOB_ERR: Job ImunifyAV loi tai {path} (status={st}, error={err_str or 'none'})")
+        errs.append(f"JOB_ERR: Job ImunifyAV loi tai {label} (status={st}, error={err_str or 'none'})")
     else:
-        clean_ok += 1
+        if path and (not targets or path in targets):
+            clean_paths.add(path)
+
+with open(clean_out, "w", encoding="utf-8") as fh:
+    for p in sorted(clean_paths):
+        fh.write(p + "\n")
 
 for e in errs:
     print(e)
-if clean_ok == 0 and not errs:
+if not clean_paths and not errs:
     print("JOB_ERR: Khong tim thay job on-demand nao hoan tat sach sau khi hang doi trong.")
     sys.exit(1)
 if errs:
@@ -818,17 +1006,148 @@ if errs:
 sys.exit(0)
 PY
 ) || job_check_rc=$?
-                        if [[ ${job_check_rc} -ne 0 ]]; then
-                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                            if [[ -n "${job_check_out}" ]]; then
-                                while IFS= read -r jline; do
-                                    [[ -z "${jline}" ]] && continue
-                                    ERR_LINES+=("- ${jline#JOB_ERR: }")
-                                done <<< "${job_check_out}"
-                            else
-                                ERR_LINES+=("- Kiem tra ket qua job on-demand ImunifyAV that bai (exit ${job_check_rc}).")
+                            if [[ ${job_check_rc} -ne 0 ]]; then
+                                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                                if [[ -n "${job_check_out}" ]]; then
+                                    while IFS= read -r jline; do
+                                        [[ -z "${jline}" ]] && continue
+                                        ERR_LINES+=("- ${jline#JOB_ERR: }")
+                                    done <<< "${job_check_out}"
+                                else
+                                    ERR_LINES+=("- Kiem tra ket qua job on-demand ImunifyAV that bai (exit ${job_check_rc}).")
+                                fi
                             fi
                         fi
+                    fi
+                fi
+            fi
+
+            # Update rotation state, compute staleness guard & coverage report (full/batch mode only, never --path)
+            if [[ -z "${SCAN_PATH}" && ${#ALL_TARGETS[@]} -gt 0 ]]; then
+                now_ts=$(date +%s)
+                state_next_file="${WORK_TMP}/state_next.json"
+                cov_out_file="${WORK_TMP}/coverage_out.txt"
+                : > "${state_next_file}"
+                : > "${cov_out_file}"
+                chmod 600 "${state_next_file}" "${cov_out_file}"
+
+                upd_rc=0
+                python3 - "${all_targets_file}" "${selected_targets_file}" "${clean_targets_file}" "${state_valid_path}" "${BATCH_SIZE}" "${now_ts}" "${state_next_file}" "${cov_out_file}" <<'PY' || upd_rc=$?
+import json, math, sys
+
+(
+    all_path, sel_path, clean_path, state_path,
+    batch_size_str, now_ts_str, out_state_path, out_cov_path
+) = sys.argv[1:9]
+batch_size = int(batch_size_str)
+now_ts = int(now_ts_str)
+
+with open(all_path, "r", encoding="utf-8") as fh:
+    eligible = sorted({ln.strip() for ln in fh if ln.strip()})
+with open(sel_path, "r", encoding="utf-8") as fh:
+    selected = [ln.strip() for ln in fh if ln.strip()]
+with open(clean_path, "r", encoding="utf-8") as fh:
+    clean_set = {ln.strip() for ln in fh if ln.strip()}
+
+old_sites = {}
+if state_path:
+    with open(state_path, "r", encoding="utf-8") as fh:
+        old_sites = (json.load(fh).get("sites") or {})
+
+eligible_set = set(eligible)
+new_sites = {}
+for p in eligible:
+    old_e = old_sites.get(p) if isinstance(old_sites.get(p), dict) else {}
+    first_seen = int(old_e.get("first_seen_ts") or 0)
+    if first_seen <= 0:
+        first_seen = now_ts
+    last_ts = now_ts if p in clean_set else int(old_e.get("last_success_ts") or 0)
+    new_sites[p] = {"first_seen_ts": first_seen, "last_success_ts": last_ts}
+
+with open(out_state_path, "w", encoding="utf-8") as fh:
+    json.dump({"version": 1, "sites": new_sites}, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+
+def path_to_domain(p):
+    parts = [x for x in p.rstrip("/").split("/") if x]
+    if len(parts) >= 2 and parts[-1] == "public_html":
+        return parts[-2]
+    return p
+
+total_sites = len(eligible)
+eff_batch = total_sites if (batch_size == 0 or batch_size >= total_sites) else batch_size
+cycle_days = max(1, math.ceil(total_sites / eff_batch))
+stale_limit = max(3, cycle_days + 2)
+
+ages = []
+stale = []
+for p in eligible:
+    e = new_sites[p]
+    last_ts = int(e.get("last_success_ts") or 0)
+    first_seen = int(e.get("first_seen_ts") or now_ts)
+    if last_ts > 0:
+        age = max(0.0, (now_ts - last_ts) / 86400.0)
+        label = f"{int(age)} ngay"
+    else:
+        age = max(0.0, (now_ts - first_seen) / 86400.0)
+        label = f"chua quet ({int(age)} ngay)"
+    dom = path_to_domain(p)
+    ages.append((age, dom, label))
+    if age > stale_limit:
+        stale.append((age, dom, label))
+
+ages.sort(key=lambda x: (-x[0], x[1]))
+stale.sort(key=lambda x: (-x[0], x[1]))
+
+_, oldest_dom, oldest_str = ages[0]
+batch_label = "all" if batch_size == 0 else str(batch_size)
+
+lines = []
+if stale:
+    top5 = [f"{dom} ({lbl})" for _, dom, lbl in stale[:5]]
+    lines.append(f"STALE_ERR: Co {len(stale)} site qua han quet (nguong {stale_limit} ngay): " + ", ".join(top5))
+
+lines.append(
+    f"COV_LINE: [Pham vi quet] Hom nay: {len(selected)}/{total_sites} site (batch={batch_label}). "
+    f"Chu ky day du: ~{cycle_days} ngay. Site cu nhat chua quet lai: {oldest_dom} ({oldest_str})."
+)
+for p in selected:
+    lines.append(f"COV_LINE: - {path_to_domain(p)}")
+
+with open(out_cov_path, "w", encoding="utf-8") as fh:
+    for ln in lines:
+        fh.write(ln + "\n")
+PY
+                if [[ ${upd_rc} -ne 0 ]]; then
+                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                    ERR_LINES+=("- Loi tinh toan trang thai xoay vong/staleness (exit ${upd_rc}).")
+                else
+                    # Write state atomically ONLY if existing state was not corrupt
+                    if [[ ${STATE_CORRUPT} -eq 0 ]]; then
+                        TMP_STATE_FILE=$(umask 077 && mktemp /var/hostvn/.imav_scan_state.XXXXXX) || TMP_STATE_FILE=""
+                        if [[ -z "${TMP_STATE_FILE}" ]] || ! cp "${state_next_file}" "${TMP_STATE_FILE}" \
+                            || ! chmod 600 "${TMP_STATE_FILE}" \
+                            || ! mv -f "${TMP_STATE_FILE}" "${SCAN_STATE_FILE}"; then
+                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                            ERR_LINES+=("- Khong the ghi file trang thai xoay vong ${SCAN_STATE_FILE}.")
+                        else
+                            chown root:root "${SCAN_STATE_FILE}" 2>/dev/null || true
+                            TMP_STATE_FILE=""
+                        fi
+                    fi
+
+                    cov_lines=()
+                    while IFS= read -r cln; do
+                        [[ -z "${cln}" ]] && continue
+                        if [[ "${cln}" == STALE_ERR:* ]]; then
+                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                            ERR_LINES+=("- ${cln#STALE_ERR: }")
+                        elif [[ "${cln}" == COV_LINE:* ]]; then
+                            cov_lines+=("${cln#COV_LINE: }")
+                        fi
+                    done < "${cov_out_file}"
+                    if [[ ${#cov_lines[@]} -gt 0 ]]; then
+                        COVERAGE_SECTION=$(printf '%s\n' "${cov_lines[@]}")
                     fi
                 fi
             fi
@@ -1316,6 +1635,9 @@ REPORT="[HostVN] Bao cao quet Malware - ${HOST_NAME} (${SERVER_IP})
 Thoi gian: ${NOW_STR}
 Tong phat hien: ${TOTAL_FINDINGS} | Loi quet: ${SCAN_ERRORS}"
 
+if [[ -n "${COVERAGE_SECTION}" ]]; then
+    REPORT="${REPORT}"$'\n\n'"${COVERAGE_SECTION}"
+fi
 if [[ -n "${IMAV_SECTION}" ]]; then
     REPORT="${REPORT}"$'\n\n'"${IMAV_SECTION}"
 fi
@@ -1355,7 +1677,7 @@ else
     fi
 fi
 
-# Heartbeat ping: ONLY on full scan with zero scan errors and no failed Telegram delivery
+# Heartbeat ping: ONLY on full/batch scan with zero scan errors and no failed Telegram delivery
 if [[ -n "${HEARTBEAT_URL}" \
     && ${DB_ONLY} -eq 0 \
     && ${NO_SCAN} -eq 0 \

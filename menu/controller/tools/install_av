@@ -16,6 +16,8 @@ source /var/hostvn/menu/helpers/function
 IMAV_ALERT_SCRIPT="/var/hostvn/menu/cronjob/imav_scan_alert"
 IMAV_TG_CONF="/var/hostvn/.imav_telegram.conf"
 MAIN_TG_CONF="/var/hostvn/.telegram_bot.conf"
+IMAV_SCAN_CONF="/var/hostvn/.imav_scan.conf"
+IMAV_CFG_BACKUP="/var/hostvn/.imav_config_backup.json"
 
 _av_read_conf_val() {
     local file="$1" key="$2"
@@ -258,6 +260,9 @@ _install_imav() {
 
     printf "%s\n" "${GREEN}Cai dat ImunifyAV Standalone (Free) thanh cong.${NC}"
     systemctl status imunify-antivirus --no-pager -l 2>/dev/null | head -n 10 || true
+    if ! _tune_imav_config; then
+        printf "%s\n" "${YELLOW}Canh bao: Khong the tu dong toi uu cau hinh ImunifyAV. Ban co the chay lai o muc 9.${NC}"
+    fi
     printf "%s\n" "${YELLOW}Goi y: Chon muc 5 de cau hinh/test Telegram va muc 4 de bat lich quet tu dong (Cron).${NC}"
     return 0
 }
@@ -268,11 +273,35 @@ _scan_malware() {
             printf "%s\n" "${RED}Khong tim thay script ${IMAV_ALERT_SCRIPT}.${NC}"
             return 1
         fi
-        printf "%s\n" "${GREEN}Dang chay quet ImunifyAV + kiem tra WordPress DB...${NC}"
-        if ! bash "${IMAV_ALERT_SCRIPT}" --manual; then
-            printf "%s\n" "${RED}Qua trinh quet co loi. Vui long kiem tra bao cao phia tren.${NC}"
-            return 1
-        fi
+        printf "%s\n" "1. Quet theo lo hien tai (batch)"
+        printf "%s\n" "2. Quet tat ca site ngay (--all)"
+        printf "%s\n" "0. Huy"
+        local scan_opt=""
+        read -r -p "Nhap lua chon [0-2]: " scan_opt || return 0
+        case "${scan_opt}" in
+            1)
+                printf "%s\n" "${GREEN}Dang chay quet ImunifyAV (batch) + kiem tra WordPress DB...${NC}"
+                if ! bash "${IMAV_ALERT_SCRIPT}" --manual; then
+                    printf "%s\n" "${RED}Qua trinh quet co loi. Vui long kiem tra bao cao phia tren.${NC}"
+                    return 1
+                fi
+                ;;
+            2)
+                printf "%s\n" "${GREEN}Dang chay quet ImunifyAV (tat ca site) + kiem tra WordPress DB...${NC}"
+                if ! bash "${IMAV_ALERT_SCRIPT}" --manual --all; then
+                    printf "%s\n" "${RED}Qua trinh quet co loi. Vui long kiem tra bao cao phia tren.${NC}"
+                    return 1
+                fi
+                ;;
+            0|"")
+                printf "%s\n" "Da huy thao tac."
+                return 0
+                ;;
+            *)
+                printf "%s\n" "${RED}${WRONG_OPTION:-Lua chon khong hop le.}${NC}"
+                return 1
+                ;;
+        esac
         return 0
     elif command -v clamscan >/dev/null 2>&1; then
         printf "%s\n" "${GREEN}Update Malware Database (freshclam)...${NC}"
@@ -319,9 +348,59 @@ _remove_imav_cron() {
     return ${rc}
 }
 
+_av_count_eligible_sites() {
+    local cnt=0 conf u d
+    for conf in /var/hostvn/users/.*.conf; do
+        [[ -f "${conf}" ]] || continue
+        u=$(_av_read_conf_val "${conf}" "username" || true)
+        d=$(_av_read_conf_val "${conf}" "domain" || true)
+        if [[ -z "${d}" ]]; then
+            d=$(basename "${conf}")
+            d="${d#.}"
+            d="${d%.conf}"
+        fi
+        if [[ -z "${u}" || ! "${u}" =~ ^[a-zA-Z0-9._-]+$ || "${u}" == "." || "${u}" == ".." ]]; then
+            continue
+        fi
+        if [[ -z "${d}" || ! "${d}" =~ ^[a-zA-Z0-9.-]+$ || "${d}" == *..* || "${d}" == .* || "${d}" == *. ]]; then
+            continue
+        fi
+        [[ -d "/home/${u}/${d}/public_html" ]] && cnt=$((cnt + 1))
+    done
+    printf '%d' "${cnt}"
+}
+
+_av_write_scan_conf() {
+    local bsize="$1"
+    local tmp_conf
+    tmp_conf=$(umask 077 && mktemp /var/hostvn/.imav_scan.XXXXXX) || return 1
+    if ! printf 'BATCH_SIZE=%s\n' "${bsize}" > "${tmp_conf}"; then
+        rm -f "${tmp_conf}"
+        return 1
+    fi
+    if ! chmod 600 "${tmp_conf}" || ! mv -f "${tmp_conf}" "${IMAV_SCAN_CONF}"; then
+        rm -f "${tmp_conf}"
+        return 1
+    fi
+    return 0
+}
+
 _manage_imav_cron() {
-    local cur_cron
+    local cur_cron cur_batch eligible_cnt cycle_days
     cur_cron=$(crontab -l 2>/dev/null | grep 'imav_scan_alert' || true)
+    cur_batch=10
+    if [[ -r "${IMAV_SCAN_CONF}" ]]; then
+        local cb
+        cb=$(_av_read_conf_val "${IMAV_SCAN_CONF}" "BATCH_SIZE" || true)
+        [[ "${cb}" =~ ^[0-9]+$ ]] && cur_batch=$((10#${cb}))
+    fi
+    eligible_cnt=$(_av_count_eligible_sites)
+    if [[ ${eligible_cnt} -le 0 || ${cur_batch} -eq 0 || ${cur_batch} -ge ${eligible_cnt} ]]; then
+        cycle_days=1
+    else
+        cycle_days=$(( (eligible_cnt + cur_batch - 1) / cur_batch ))
+    fi
+
     printf "%s\n" "=== Lich quet tu dong ImunifyAV (Cron) ==="
     if [[ -n "${cur_cron}" ]]; then
         printf "%s\n" "${GREEN}Trang thai: DANG BAT${NC}"
@@ -329,13 +408,16 @@ _manage_imav_cron() {
     else
         printf "%s\n" "${YELLOW}Trang thai: DANG TAT${NC}"
     fi
+    printf "So site hop le: %d | BATCH_SIZE: %d (0 = tat ca) | Chu ky day du: ~%d ngay\n" \
+        "${eligible_cnt}" "${cur_batch}" "${cycle_days}"
     echo
     printf "%s\n" "1. Bat / Doi lich quet tu dong (mac dinh: 0 3 * * *)"
     printf "%s\n" "2. Tat lich quet tu dong"
+    printf "%s\n" "3. Dat so site moi ngay (BATCH_SIZE, 0 = quet tat ca)"
     printf "%s\n" "0. Quay lai"
 
     local c_opt=""
-    read -r -p "Nhap lua chon [0-2]: " c_opt || return 0
+    read -r -p "Nhap lua chon [0-3]: " c_opt || return 0
     case "${c_opt}" in
         1)
             local cron_expr=""
@@ -363,6 +445,21 @@ _manage_imav_cron() {
                 printf "%s\n" "${GREEN}Da tat lich quet tu dong ImunifyAV.${NC}"
             else
                 printf "%s\n" "${RED}Tat lich quet tu dong that bai.${NC}"
+                return 1
+            fi
+            ;;
+        3)
+            local new_batch=""
+            read -r -p "Nhap so site quet moi ngay (BATCH_SIZE, 0 = tat ca, mac dinh 10): " new_batch || return 0
+            if [[ ! "${new_batch}" =~ ^[0-9]+$ ]]; then
+                printf "%s\n" "${RED}Gia tri khong hop le (phai la so nguyen >= 0).${NC}"
+                return 1
+            fi
+            new_batch=$((10#${new_batch}))
+            if _av_write_scan_conf "${new_batch}"; then
+                printf "%s\n" "${GREEN}Da luu BATCH_SIZE=${new_batch} tai ${IMAV_SCAN_CONF} (chmod 600).${NC}"
+            else
+                printf "%s\n" "${RED}Loi: Khong the luu ${IMAV_SCAN_CONF}.${NC}"
                 return 1
             fi
             ;;
@@ -513,6 +610,210 @@ _config_imav_telegram() {
     esac
 }
 
+_tune_imav_config() {
+    if ! command -v imunify-antivirus >/dev/null 2>&1; then
+        printf "%s\n" "${RED}ImunifyAV chua duoc cai dat.${NC}"
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf "%s\n" "${RED}Thieu python3 de toi uu cau hinh ImunifyAV.${NC}"
+        return 1
+    fi
+
+    local tmp_dir
+    tmp_dir=$(umask 077 && mktemp -d /tmp/hostvn_imav_tune.XXXXXX) || {
+        printf "%s\n" "${RED}Khong the tao thu muc tam.${NC}"
+        return 1
+    }
+    chmod 700 "${tmp_dir}"
+
+    if ! imunify-antivirus config show --json >"${tmp_dir}/before.json" 2>/dev/null; then
+        rm -rf "${tmp_dir:?}"
+        printf "%s\n" "${RED}Khong the doc cau hinh ImunifyAV hien tai.${NC}"
+        return 1
+    fi
+
+    if [[ ! -f "${IMAV_CFG_BACKUP}" ]]; then
+        local tmp_bak
+        tmp_bak=$(umask 077 && mktemp /var/hostvn/.imav_cfg_bak.XXXXXX) || {
+            rm -rf "${tmp_dir:?}"
+            printf "%s\n" "${RED}Khong the tao file backup cau hinh ImunifyAV.${NC}"
+            return 1
+        }
+        if ! python3 - "${tmp_dir}/before.json" "${tmp_bak}" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    raw = json.load(fh)
+cfg = raw.get("items") if isinstance(raw, dict) and isinstance(raw.get("items"), dict) else raw
+if not isinstance(cfg, dict):
+    sys.exit(1)
+ms = cfg.get("MALWARE_SCANNING") or {}
+sch = cfg.get("MALWARE_SCAN_SCHEDULE") or {}
+bak = {
+    "MALWARE_SCANNING": {
+        "parallel_scans_limit": ms.get("parallel_scans_limit"),
+        "default_action": ms.get("default_action"),
+    },
+    "MALWARE_SCAN_SCHEDULE": {
+        "interval": sch.get("interval"),
+    },
+}
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(bak, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+PY
+        then
+            rm -f "${tmp_bak}"
+            rm -rf "${tmp_dir:?}"
+            printf "%s\n" "${RED}Khong the trich xuat cau hinh ImunifyAV de sao luu.${NC}"
+            return 1
+        fi
+        if ! chmod 600 "${tmp_bak}" || ! mv -f "${tmp_bak}" "${IMAV_CFG_BACKUP}"; then
+            rm -f "${tmp_bak}"
+            rm -rf "${tmp_dir:?}"
+            printf "%s\n" "${RED}Khong the luu backup cau hinh tai ${IMAV_CFG_BACKUP}.${NC}"
+            return 1
+        fi
+        printf "%s\n" "${GREEN}Da sao luu cau hinh goc tai ${IMAV_CFG_BACKUP} (chmod 600).${NC}"
+    fi
+
+    local cpus n_par
+    cpus=$(nproc 2>/dev/null || echo 2)
+    n_par=$((cpus / 2))
+    [[ ${n_par} -lt 1 ]] && n_par=1
+    [[ ${n_par} -gt 4 ]] && n_par=4
+
+    local payload
+    payload="{\"MALWARE_SCANNING\":{\"parallel_scans_limit\":${n_par},\"default_action\":\"notify\"},\"MALWARE_SCAN_SCHEDULE\":{\"interval\":\"none\"}}"
+    if ! imunify-antivirus config update "${payload}"; then
+        rm -rf "${tmp_dir:?}"
+        printf "%s\n" "${RED}Cap nhat cau hinh ImunifyAV that bai.${NC}"
+        return 1
+    fi
+
+    if ! imunify-antivirus config show --json >"${tmp_dir}/after.json" 2>/dev/null; then
+        rm -rf "${tmp_dir:?}"
+        printf "%s\n" "${RED}Khong the doc lai cau hinh ImunifyAV sau khi cap nhat.${NC}"
+        return 1
+    fi
+
+    local verify_rc=0
+    python3 - "${tmp_dir}/after.json" "${n_par}" <<'PY' || verify_rc=$?
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    raw = json.load(fh)
+exp_par = int(sys.argv[2])
+cfg = raw.get("items") if isinstance(raw, dict) and isinstance(raw.get("items"), dict) else raw
+if not isinstance(cfg, dict):
+    print("FAIL: Cau hinh tra ve khong hop le")
+    sys.exit(1)
+ms = cfg.get("MALWARE_SCANNING") or {}
+sch = cfg.get("MALWARE_SCAN_SCHEDULE") or {}
+checks = [
+    ("MALWARE_SCANNING.parallel_scans_limit", ms.get("parallel_scans_limit"), exp_par),
+    ("MALWARE_SCANNING.default_action", ms.get("default_action"), "notify"),
+    ("MALWARE_SCAN_SCHEDULE.interval", sch.get("interval"), "none"),
+]
+ok = True
+for k, got, exp in checks:
+    st = "OK" if got == exp else "FAIL"
+    if st != "OK":
+        ok = False
+    print(f"  {k}: {got} (expected {exp}) -> {st}")
+sys.exit(0 if ok else 1)
+PY
+    rm -rf "${tmp_dir:?}"
+    if [[ ${verify_rc} -eq 0 ]]; then
+        printf "%s\n" "${GREEN}Toi uu cau hinh ImunifyAV thanh cong.${NC}"
+        return 0
+    else
+        printf "%s\n" "${RED}Mot so gia tri cau hinh ImunifyAV khong khop sau khi cap nhat.${NC}"
+        return 1
+    fi
+}
+
+_restore_imav_config() {
+    if ! command -v imunify-antivirus >/dev/null 2>&1; then
+        printf "%s\n" "${RED}ImunifyAV chua duoc cai dat.${NC}"
+        return 1
+    fi
+    if [[ ! -r "${IMAV_CFG_BACKUP}" ]]; then
+        printf "%s\n" "${RED}Khong tim thay file backup cau hinh ${IMAV_CFG_BACKUP}.${NC}"
+        return 1
+    fi
+
+    local tmp_dir
+    tmp_dir=$(umask 077 && mktemp -d /tmp/hostvn_imav_tune.XXXXXX) || return 1
+    chmod 700 "${tmp_dir}"
+
+    local payload=""
+    if ! payload=$(python3 - "${IMAV_CFG_BACKUP}" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    bak = json.load(fh)
+if not isinstance(bak, dict):
+    sys.exit(1)
+out = {}
+for sec, vals in bak.items():
+    if isinstance(vals, dict):
+        clean = {k: v for k, v in vals.items() if v is not None}
+        if clean:
+            out[sec] = clean
+if not out:
+    sys.exit(1)
+print(json.dumps(out))
+PY
+    ); then
+        rm -rf "${tmp_dir:?}"
+        printf "%s\n" "${RED}File backup cau hinh ${IMAV_CFG_BACKUP} khong hop le.${NC}"
+        return 1
+    fi
+
+    if ! imunify-antivirus config update "${payload}"; then
+        rm -rf "${tmp_dir:?}"
+        printf "%s\n" "${RED}Hoan tac cau hinh ImunifyAV that bai.${NC}"
+        return 1
+    fi
+
+    if ! imunify-antivirus config show --json >"${tmp_dir}/after.json" 2>/dev/null; then
+        rm -rf "${tmp_dir:?}"
+        printf "%s\n" "${RED}Khong the doc lai cau hinh ImunifyAV sau khi hoan tac.${NC}"
+        return 1
+    fi
+
+    local verify_rc=0
+    python3 - "${tmp_dir}/after.json" "${IMAV_CFG_BACKUP}" <<'PY' || verify_rc=$?
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    raw = json.load(fh)
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    bak = json.load(fh)
+cfg = raw.get("items") if isinstance(raw, dict) and isinstance(raw.get("items"), dict) else raw
+ok = True
+for sec, vals in bak.items():
+    if not isinstance(vals, dict):
+        continue
+    cur_sec = cfg.get(sec) or {}
+    for k, exp in vals.items():
+        if exp is None:
+            continue
+        got = cur_sec.get(k)
+        st = "OK" if got == exp else "FAIL"
+        if st != "OK":
+            ok = False
+        print(f"  {sec}.{k}: {got} (expected {exp}) -> {st}")
+sys.exit(0 if ok else 1)
+PY
+    rm -rf "${tmp_dir:?}"
+    if [[ ${verify_rc} -eq 0 ]]; then
+        printf "%s\n" "${GREEN}Da hoan tac cau hinh ImunifyAV thanh cong.${NC}"
+        return 0
+    else
+        printf "%s\n" "${RED}Hoan tac cau hinh ImunifyAV co gia tri khong khop.${NC}"
+        return 1
+    fi
+}
+
 _init_admin_baseline() {
     if [[ ! -f "${IMAV_ALERT_SCRIPT}" ]]; then
         printf "%s\n" "${RED}Khong tim thay script ${IMAV_ALERT_SCRIPT}.${NC}"
@@ -629,10 +930,12 @@ while true; do
     printf "${GREEN}%s${NC}\n" "6. Install ClamAV (CLI on-demand)"
     printf "${GREEN}%s${NC}\n" "7. Uninstall AV"
     printf "${GREEN}%s${NC}\n" "8. Khoi tao / Cap nhat Baseline Admin WP"
+    printf "${GREEN}%s${NC}\n" "9. Toi uu cau hinh ImunifyAV"
+    printf "${GREEN}%s${NC}\n" "10. Hoan tac cau hinh ImunifyAV"
     printf "${GREEN}%s${NC}\n" "0. Quay lai"
     printf "${GREEN}%s${NC}\n" "========================================="
 
-    read -r -p " ${SELECT_OPTION:-Nhap lua chon [0-8]:} " action || exit 0
+    read -r -p " ${SELECT_OPTION:-Nhap lua chon [0-10]:} " action || exit 0
     case "${action}" in
         1) _install_imav ;;
         2) _scan_malware ;;
@@ -642,6 +945,8 @@ while true; do
         6) _install_clamav ;;
         7) _uninstall_av ;;
         8) _init_admin_baseline ;;
+        9) _tune_imav_config ;;
+        10) _restore_imav_config ;;
         0) break ;;
         "") continue ;;
         *) printf "%s\n" "${RED}${WRONG_OPTION:-Lua chon khong chinh xac.}${NC}" ;;
