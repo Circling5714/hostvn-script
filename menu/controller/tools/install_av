@@ -377,15 +377,22 @@ _manage_imav_cron() {
 
 _av_write_tg_conf() {
     local tok="$1" cids="$2" hb_url="$3"
-    (
-        umask 077
-        {
-            [[ -n "${tok}" ]] && printf 'BOT_TOKEN="%s"\n' "${tok}"
-            [[ -n "${cids}" ]] && printf 'ALLOWED_CHAT_IDS="%s"\n' "${cids}"
-            [[ -n "${hb_url}" ]] && printf 'HEARTBEAT_URL="%s"\n' "${hb_url}"
-        } > "${IMAV_TG_CONF}"
-    )
-    chmod 600 "${IMAV_TG_CONF}"
+    local tmp_conf
+    tmp_conf=$(umask 077 && mktemp /var/hostvn/.imav_telegram.XXXXXX) || return 1
+    if [[ -n "${tok}" ]]; then
+        printf 'BOT_TOKEN="%s"\n' "${tok}" >> "${tmp_conf}" || { rm -f "${tmp_conf}"; return 1; }
+    fi
+    if [[ -n "${cids}" ]]; then
+        printf 'ALLOWED_CHAT_IDS="%s"\n' "${cids}" >> "${tmp_conf}" || { rm -f "${tmp_conf}"; return 1; }
+    fi
+    if [[ -n "${hb_url}" ]]; then
+        printf 'HEARTBEAT_URL="%s"\n' "${hb_url}" >> "${tmp_conf}" || { rm -f "${tmp_conf}"; return 1; }
+    fi
+    if ! chmod 600 "${tmp_conf}" || ! mv -f "${tmp_conf}" "${IMAV_TG_CONF}"; then
+        rm -f "${tmp_conf}"
+        return 1
+    fi
+    return 0
 }
 
 _config_imav_telegram() {
@@ -449,13 +456,21 @@ _config_imav_telegram() {
                 printf "%s\n" "${RED}Chat ID khong hop le.${NC}"
                 return 1
             fi
-            _av_write_tg_conf "${new_tok}" "${new_cids}" "${hb1}"
-            printf "%s\n" "${GREEN}Da luu cau hinh Telegram rieng tai ${IMAV_TG_CONF} (chmod 600).${NC}"
+            if _av_write_tg_conf "${new_tok}" "${new_cids}" "${hb1}"; then
+                printf "%s\n" "${GREEN}Da luu cau hinh Telegram rieng tai ${IMAV_TG_CONF} (chmod 600).${NC}"
+            else
+                printf "%s\n" "${RED}Loi: Khong the luu cau hinh Telegram tai ${IMAV_TG_CONF}.${NC}"
+                return 1
+            fi
             ;;
         3)
             if [[ -n "${hb1}" ]]; then
-                _av_write_tg_conf "" "" "${hb1}"
-                printf "%s\n" "${GREEN}Da xoa Bot Token/Chat ID rieng (van giu Heartbeat URL).${NC}"
+                if _av_write_tg_conf "" "" "${hb1}"; then
+                    printf "%s\n" "${GREEN}Da xoa Bot Token/Chat ID rieng (van giu Heartbeat URL).${NC}"
+                else
+                    printf "%s\n" "${RED}Loi: Khong the cap nhat ${IMAV_TG_CONF}.${NC}"
+                    return 1
+                fi
             else
                 rm -f "${IMAV_TG_CONF}"
                 printf "%s\n" "${GREEN}Da xoa cau hinh rieng. He thong se dung lai ${MAIN_TG_CONF} (neu co).${NC}"
@@ -466,18 +481,27 @@ _config_imav_telegram() {
             read -r -p "Nhap Heartbeat URL (https://..., de trong = xoa): " new_hb || return 0
             if [[ -z "${new_hb}" ]]; then
                 if [[ -n "${t1}" || -n "${c1}" ]]; then
-                    _av_write_tg_conf "${t1}" "${c1}" ""
+                    if _av_write_tg_conf "${t1}" "${c1}" ""; then
+                        printf "%s\n" "${GREEN}Da xoa Heartbeat URL.${NC}"
+                    else
+                        printf "%s\n" "${RED}Loi: Khong the cap nhat ${IMAV_TG_CONF}.${NC}"
+                        return 1
+                    fi
                 else
                     rm -f "${IMAV_TG_CONF}"
+                    printf "%s\n" "${GREEN}Da xoa Heartbeat URL.${NC}"
                 fi
-                printf "%s\n" "${GREEN}Da xoa Heartbeat URL.${NC}"
             else
                 if [[ ! "${new_hb}" =~ ^https?://[^[:space:]]+$ ]]; then
                     printf "%s\n" "${RED}Heartbeat URL khong hop le (phai bat dau bang http:// hoac https://, khong chua khoang trang).${NC}"
                     return 1
                 fi
-                _av_write_tg_conf "${t1}" "${c1}" "${new_hb}"
-                printf "%s\n" "${GREEN}Da luu Heartbeat URL tai ${IMAV_TG_CONF} (chmod 600).${NC}"
+                if _av_write_tg_conf "${t1}" "${c1}" "${new_hb}"; then
+                    printf "%s\n" "${GREEN}Da luu Heartbeat URL tai ${IMAV_TG_CONF} (chmod 600).${NC}"
+                else
+                    printf "%s\n" "${RED}Loi: Khong the luu Heartbeat URL tai ${IMAV_TG_CONF}.${NC}"
+                    return 1
+                fi
             fi
             ;;
         0|"")
@@ -561,12 +585,21 @@ _uninstall_av() {
         fi
     elif [[ "${av}" == "imav" ]]; then
         if command -v imunify-antivirus >/dev/null 2>&1 || [[ -d /var/hostvn/imav || -d /usr/share/nginx/private/imav ]]; then
-            local tmp_deploy
-            if tmp_deploy=$(mktemp /tmp/imav-deploy.XXXXXX.sh) && chmod 700 "${tmp_deploy}"; then
-                if curl -fsSL --max-time 60 "https://repo.imunify360.cloudlinux.com/defence360/imav-deploy.sh" -o "${tmp_deploy}" && [[ -s "${tmp_deploy}" ]]; then
-                    bash "${tmp_deploy}" --uninstall || true
-                fi
+            local tmp_deploy uninst_rc=0
+            if ! tmp_deploy=$(mktemp /tmp/imav-deploy.XXXXXX.sh) || ! chmod 700 "${tmp_deploy}"; then
+                printf "%s\n" "${RED}Khong the tao file tam de go cai dat ImunifyAV.${NC}"
+                return 1
+            fi
+            if ! curl -fsSL --max-time 60 "https://repo.imunify360.cloudlinux.com/defence360/imav-deploy.sh" -o "${tmp_deploy}" || [[ ! -s "${tmp_deploy}" ]]; then
                 rm -f "${tmp_deploy}"
+                printf "%s\n" "${RED}Tai imav-deploy.sh that bai. Khong the go cai dat ImunifyAV.${NC}"
+                return 1
+            fi
+            bash "${tmp_deploy}" --uninstall || uninst_rc=$?
+            rm -f "${tmp_deploy}"
+            if [[ ${uninst_rc} -ne 0 ]]; then
+                printf "%s\n" "${RED}Go cai dat ImunifyAV that bai (exit ${uninst_rc}).${NC}"
+                return 1
             fi
             _remove_imav_cron || true
             rm -rf /usr/share/nginx/private/imav /var/hostvn/imav /etc/sysconfig/imunify360

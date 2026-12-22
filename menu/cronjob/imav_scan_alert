@@ -29,7 +29,7 @@ SCAN_PATH=""
 DB_CLIENT=""
 DB_AUTH=()
 DB_AUTH_FILE=""
-MAL_PAGES_FILE=""
+WORK_TMP=""
 TMP_BASELINE_FILE=""
 
 TG_TOKEN=""
@@ -45,13 +45,13 @@ _cleanup() {
         rm -f "${DB_AUTH_FILE}"
         DB_AUTH_FILE=""
     fi
-    if [[ -n "${MAL_PAGES_FILE:-}" ]]; then
-        rm -f "${MAL_PAGES_FILE}"
-        MAL_PAGES_FILE=""
-    fi
     if [[ -n "${TMP_BASELINE_FILE:-}" ]]; then
         rm -f "${TMP_BASELINE_FILE}"
         TMP_BASELINE_FILE=""
+    fi
+    if [[ -n "${WORK_TMP:-}" && "${WORK_TMP}" == /tmp/hostvn_imav_work.* && -d "${WORK_TMP}" ]]; then
+        rm -rf "${WORK_TMP:?}"
+        WORK_TMP=""
     fi
 }
 trap _cleanup EXIT
@@ -235,6 +235,15 @@ if [[ ${TEST_TELEGRAM} -eq 1 ]]; then
     fi
 fi
 
+WORK_TMP=$(umask 077 && mktemp -d /tmp/hostvn_imav_work.XXXXXX) || {
+    echo "Error: Khong the tao thu muc tam lam viec." >&2
+    exit 1
+}
+chmod 700 "${WORK_TMP}" || {
+    echo "Error: Khong the chmod 700 thu muc tam." >&2
+    exit 1
+}
+
 _db_auth_init() {
     DB_CLIENT=""
     if command -v mariadb >/dev/null 2>&1; then
@@ -271,10 +280,110 @@ _db_auth_init() {
     return 0
 }
 
-_find_wp_users_table() {
-    local db="$1"
-    "${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-        "SELECT u.TABLE_NAME FROM information_schema.TABLES u INNER JOIN information_schema.TABLES um ON um.TABLE_SCHEMA = u.TABLE_SCHEMA AND um.TABLE_NAME = CONCAT(LEFT(u.TABLE_NAME, CHAR_LENGTH(u.TABLE_NAME) - 5), 'usermeta') INNER JOIN information_schema.TABLES p ON p.TABLE_SCHEMA = u.TABLE_SCHEMA AND p.TABLE_NAME = CONCAT(LEFT(u.TABLE_NAME, CHAR_LENGTH(u.TABLE_NAME) - 5), 'posts') WHERE u.TABLE_SCHEMA = '${db}' AND u.TABLE_NAME LIKE '%\\_users' LIMIT 1;" 2>&1
+_find_wp_config() {
+    local u="$1" d="$2"
+    if [[ -z "${u}" || ! "${u}" =~ ^[a-zA-Z0-9._-]+$ || "${u}" == "." || "${u}" == ".." ]]; then
+        return 1
+    fi
+    if [[ -z "${d}" || ! "${d}" =~ ^[a-zA-Z0-9.-]+$ || "${d}" == *..* || "${d}" == .* || "${d}" == *. ]]; then
+        return 1
+    fi
+    if [[ -f "/home/${u}/${d}/public_html/wp-config.php" ]]; then
+        printf '%s' "/home/${u}/${d}/public_html/wp-config.php"
+        return 0
+    elif [[ -f "/home/${u}/${d}/wp-config.php" ]]; then
+        printf '%s' "/home/${u}/${d}/wp-config.php"
+        return 0
+    fi
+    return 1
+}
+
+_parse_wp_table_prefix() {
+    local wp_cfg="$1"
+    [[ -r "${wp_cfg}" ]] || return 1
+    python3 - "${wp_cfg}" <<'PY'
+import re, sys
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="ignore") as fh:
+        src = fh.read()
+except OSError:
+    sys.exit(1)
+
+# Strip PHP comments (/* ... */, // ..., # ...) outside string literals
+out = []
+i = 0
+n = len(src)
+in_sq = False
+in_dq = False
+while i < n:
+    ch = src[i]
+    if in_sq:
+        out.append(ch)
+        if ch == "\\" and i + 1 < n:
+            out.append(src[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = False
+        i += 1
+    elif in_dq:
+        out.append(ch)
+        if ch == "\\" and i + 1 < n:
+            out.append(src[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            in_dq = False
+        i += 1
+    else:
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+        elif ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            end = src.find("*/", i + 2)
+            if end == -1:
+                break
+            out.append(" ")
+            i = end + 2
+        elif (ch == "/" and i + 1 < n and src[i + 1] == "/") or ch == "#":
+            nl = src.find("\n", i)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+        else:
+            out.append(ch)
+            i += 1
+
+cleaned = "".join(out)
+matches = re.findall(r"(?m)^\s*\$table_prefix\s*=\s*(['\"])([A-Za-z0-9_]+)\1\s*;", cleaned)
+if not matches:
+    sys.exit(1)
+
+prefix = matches[-1][1]
+if not re.match(r"^[A-Za-z0-9_]+$", prefix):
+    sys.exit(1)
+print(prefix)
+PY
+}
+
+_verify_wp_tables() {
+    local db="$1" prefix="$2"
+    local cnt="" rc=0
+    cnt=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='${db}' AND TABLE_NAME IN ('${prefix}users', '${prefix}usermeta', '${prefix}posts');" \
+        2>"${WORK_TMP}/sql.err") || rc=$?
+    if [[ ${rc} -ne 0 ]]; then
+        return 2
+    fi
+    cnt=$(printf '%s' "${cnt}" | tr -d '[:space:]')
+    [[ "${cnt}" == "3" ]]
 }
 
 # --------------------------------------------------------------------------- #
@@ -286,48 +395,63 @@ if [[ ${INIT_BASELINE} -eq 1 ]]; then
         exit 1
     fi
 
-    raw_rows=""
+    rows_file="${WORK_TMP}/baseline_rows.tsv"
+    : > "${rows_file}"
+    chmod 600 "${rows_file}"
+
     for conf in /var/hostvn/users/.*.conf; do
         [[ -f "${conf}" ]] || continue
+        u=$(_read_conf_val "${conf}" "username" || true)
         d=$(_read_conf_val "${conf}" "domain" || true)
         if [[ -z "${d}" ]]; then
             d=$(basename "${conf}")
             d="${d#.}"
             d="${d%.conf}"
         fi
+        wp_cfg=""
+        wp_cfg=$(_find_wp_config "${u}" "${d}" || true)
+        [[ -z "${wp_cfg}" ]] && continue
+
         db=$(_read_conf_val "${conf}" "db_name" || true)
         if [[ -z "${db}" || ! "${db}" =~ ^[a-zA-Z0-9._-]+$ || "${db}" == "." || "${db}" == ".." ]]; then
-            continue
-        fi
-
-        q_out=""
-        q_rc=0
-        q_out=$(_find_wp_users_table "${db}") || q_rc=$?
-        if [[ ${q_rc} -ne 0 ]]; then
-            echo "Loi truy van information_schema cho ${d} (${db}): ${q_out}" >&2
+            echo "Loi: Website WordPress ${d} thieu hoac sai db_name." >&2
             exit 1
         fi
-        users_tbl=$(printf '%s\n' "${q_out}" | head -n 1)
-        if [[ -z "${users_tbl}" || ! "${users_tbl}" =~ ^[a-zA-Z0-9_]+$ ]]; then
-            continue
-        fi
-        prefix="${users_tbl%users}"
 
-        adm_out=""
+        prefix=""
+        if ! prefix=$(_parse_wp_table_prefix "${wp_cfg}"); then
+            echo "Loi: Khong the doc \$table_prefix hop le tu ${wp_cfg}." >&2
+            exit 1
+        fi
+
+        vt_rc=0
+        _verify_wp_tables "${db}" "${prefix}" || vt_rc=$?
+        if [[ ${vt_rc} -eq 2 ]]; then
+            sql_err=$(tr '\n' ' ' < "${WORK_TMP}/sql.err" 2>/dev/null || true)
+            echo "Loi truy van information_schema cho ${d} (${db}): ${sql_err}" >&2
+            exit 1
+        elif [[ ${vt_rc} -ne 0 ]]; then
+            echo "Loi: DB ${db} cua ${d} thieu bang ${prefix}users/${prefix}usermeta/${prefix}posts." >&2
+            exit 1
+        fi
+
+        adm_file="${WORK_TMP}/adm_init.tsv"
         adm_rc=0
-        adm_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-            "SELECT u.ID, u.user_login, u.user_email, u.user_registered, SHA2(u.user_pass, 256) FROM \`${db}\`.\`${prefix}users\` u INNER JOIN \`${db}\`.\`${prefix}usermeta\` um ON u.ID = um.user_id AND um.meta_key = '${prefix}capabilities' WHERE um.meta_value LIKE '%administrator%' ORDER BY u.ID ASC;" 2>&1) || adm_rc=$?
+        "${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+            "SELECT u.ID, u.user_login, u.user_email, u.user_registered, SHA2(u.user_pass, 256) FROM \`${db}\`.\`${prefix}users\` u INNER JOIN \`${db}\`.\`${prefix}usermeta\` um ON u.ID = um.user_id AND um.meta_key = '${prefix}capabilities' WHERE um.meta_value LIKE '%administrator%' ORDER BY u.ID ASC;" \
+            >"${adm_file}" 2>"${WORK_TMP}/sql.err" || adm_rc=$?
         if [[ ${adm_rc} -ne 0 ]]; then
-            echo "Loi truy van admin cho ${d} (${db}): ${adm_out}" >&2
+            sql_err=$(tr '\n' ' ' < "${WORK_TMP}/sql.err" 2>/dev/null || true)
+            echo "Loi truy van admin cho ${d} (${db}): ${sql_err}" >&2
             exit 1
         fi
 
-        # Record site even if 0 admins so baseline tracks the site explicitly
-        raw_rows="${raw_rows}SITE"$'\t'"${d}"$'\t'"${db}"$'\n'
+        printf 'SITE\t%s\t%s\n' "${d}" "${db}" >> "${rows_file}"
         while IFS=$'\t' read -r uid ulogin uemail ureg upass_sha; do
             [[ -z "${uid}" ]] && continue
-            raw_rows="${raw_rows}ADMIN"$'\t'"${d}"$'\t'"${db}"$'\t'"${uid}"$'\t'"${ulogin}"$'\t'"${uemail}"$'\t'"${ureg}"$'\t'"${upass_sha}"$'\n'
-        done <<< "${adm_out}"
+            printf 'ADMIN\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "${d}" "${db}" "${uid}" "${ulogin}" "${uemail}" "${ureg}" "${upass_sha}" >> "${rows_file}"
+        done < "${adm_file}"
     done
 
     TMP_BASELINE_FILE=$(umask 077 && mktemp /var/hostvn/.imav_admin_baseline.XXXXXX) || {
@@ -335,35 +459,37 @@ if [[ ${INIT_BASELINE} -eq 1 ]]; then
         exit 1
     }
 
-    if ! BASELINE_TMP="${TMP_BASELINE_FILE}" RAW_ROWS="${raw_rows}" python3 - <<'PY'
-import datetime, json, os
+    if ! python3 - "${rows_file}" "${TMP_BASELINE_FILE}" <<'PY'
+import datetime, json, sys
 
+rows_path, out_path = sys.argv[1], sys.argv[2]
 sites = {}
-for line in os.environ.get("RAW_ROWS", "").splitlines():
-    line = line.rstrip("\r\n")
-    if not line:
-        continue
-    parts = line.split("\t")
-    kind = parts[0]
-    if kind == "SITE" and len(parts) >= 3:
-        dom, db = parts[1], parts[2]
-        sites.setdefault(dom, {"db": db, "admins": []})
-    elif kind == "ADMIN" and len(parts) >= 8:
-        dom, db, uid, ulogin, uemail, ureg, upass_sha = parts[1:8]
-        sites.setdefault(dom, {"db": db, "admins": []})
-        sites[dom]["admins"].append({
-            "id": int(uid),
-            "user_login": ulogin,
-            "user_email": uemail,
-            "pass_sha256": upass_sha,
-        })
-        print(f"  [{dom}] ID={uid} user={ulogin} email={uemail} reg={ureg}")
+with open(rows_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\r\n")
+        if not line:
+            continue
+        parts = line.split("\t")
+        kind = parts[0]
+        if kind == "SITE" and len(parts) >= 3:
+            dom, db = parts[1], parts[2]
+            sites.setdefault(dom, {"db": db, "admins": []})
+        elif kind == "ADMIN" and len(parts) >= 8:
+            dom, db, uid, ulogin, uemail, ureg, upass_sha = parts[1:8]
+            sites.setdefault(dom, {"db": db, "admins": []})
+            sites[dom]["admins"].append({
+                "id": int(uid),
+                "user_login": ulogin,
+                "user_email": uemail,
+                "pass_sha256": upass_sha,
+            })
+            print(f"  [{dom}] ID={uid} user={ulogin} email={uemail} reg={ureg}")
 
 payload = {
     "created_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
     "sites": sites,
 }
-with open(os.environ["BASELINE_TMP"], "w", encoding="utf-8") as fh:
+with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2, sort_keys=True)
     fh.write("\n")
 print(f"Da ghi baseline cho {len(sites)} website WordPress.")
@@ -388,18 +514,25 @@ exec 9>/var/lock/hostvn_imav_scan.lock
 flock -n 9 || { echo "Another scan is running"; exit 0; }
 
 _imav_is_scanning() {
-    local status_json="" list_json="" st_rc=0 ls_rc=0
-    status_json=$(imunify-antivirus malware on-demand status --json 2>/dev/null) || st_rc=$?
-    list_json=$(imunify-antivirus malware on-demand list --json 2>/dev/null) || ls_rc=$?
-    if [[ ${st_rc} -ne 0 ]]; then status_json=""; fi
-    if [[ ${ls_rc} -ne 0 ]]; then list_json=""; fi
-    if [[ -z "${status_json}" && -z "${list_json}" ]]; then
+    local st_file="${WORK_TMP}/ondemand_status.json"
+    local ls_file="${WORK_TMP}/ondemand_list.json"
+    local st_rc=0 ls_rc=0
+
+    : > "${st_file}"
+    : > "${ls_file}"
+    chmod 600 "${st_file}" "${ls_file}"
+
+    imunify-antivirus malware on-demand status --json >"${st_file}" 2>/dev/null || st_rc=$?
+    imunify-antivirus malware on-demand list --json >"${ls_file}" 2>/dev/null || ls_rc=$?
+    if [[ ${st_rc} -ne 0 ]]; then : > "${st_file}"; fi
+    if [[ ${ls_rc} -ne 0 ]]; then : > "${ls_file}"; fi
+    if [[ ! -s "${st_file}" && ! -s "${ls_file}" ]]; then
         return 2
     fi
 
     local py_rc=0
-    IMAV_STATUS_JSON="${status_json}" IMAV_LIST_JSON="${list_json}" python3 - <<'PY' || py_rc=$?
-import json, os, sys
+    python3 - "${st_file}" "${ls_file}" <<'PY' || py_rc=$?
+import json, sys
 
 active_states = {"running", "queued", "in_progress", "pending", "started", "scanning"}
 
@@ -420,9 +553,13 @@ def item_active(it):
         return True
     return False
 
-def inspect_json(raw):
-    # Returns (valid_json, is_active)
-    if not raw or not raw.strip():
+def inspect_file(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read()
+    except OSError:
+        return (False, False)
+    if not raw.strip():
         return (False, False)
     try:
         obj = json.loads(raw)
@@ -454,8 +591,8 @@ def inspect_json(raw):
         return (True, False)
     return (False, False)
 
-v1, a1 = inspect_json(os.environ.get("IMAV_STATUS_JSON", ""))
-v2, a2 = inspect_json(os.environ.get("IMAV_LIST_JSON", ""))
+v1, a1 = inspect_file(sys.argv[1])
+v2, a2 = inspect_file(sys.argv[2])
 if a1 or a2:
     sys.exit(0)
 if not v1 and not v2:
@@ -480,7 +617,7 @@ if [[ -r "${IMAV_TG_CONF}" ]]; then
 fi
 
 # --------------------------------------------------------------------------- #
-# Part 1: ImunifyAV Scan & Malicious List (paginated)
+# Part 1: ImunifyAV Scan & Malicious List (paginated, file-backed)
 # --------------------------------------------------------------------------- #
 if [[ ${DB_ONLY} -eq 0 ]]; then
     if ! command -v imunify-antivirus >/dev/null 2>&1; then
@@ -512,9 +649,49 @@ if [[ ${DB_ONLY} -eq 0 ]]; then
                 done
             fi
 
+            if [[ -z "${SCAN_PATH}" && ${#TARGETS[@]} -eq 0 ]]; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- Khong tim thay thu muc website nao de quet (TARGETS rong).")
+            fi
+
+            scan_start_ts=$(date +%s)
+            scanids_file="${WORK_TMP}/started_scanids.txt"
+            targets_file="${WORK_TMP}/targets.txt"
+            : > "${scanids_file}"
+            : > "${targets_file}"
+            chmod 600 "${scanids_file}" "${targets_file}"
+
             started_any=0
             for target in "${TARGETS[@]}"; do
-                if imunify-antivirus malware on-demand start --path="${target}" >/dev/null 2>&1; then
+                printf '%s\n' "${target}" >> "${targets_file}"
+                start_out="${WORK_TMP}/start_out.json"
+                : > "${start_out}"
+                chmod 600 "${start_out}"
+                if imunify-antivirus malware on-demand start --path="${target}" --json >"${start_out}" 2>/dev/null; then
+                    started_any=1
+                    sid=$(python3 - "${start_out}" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="ignore") as fh:
+        obj = json.load(fh)
+except Exception:
+    raise SystemExit(0)
+if isinstance(obj, dict):
+    for cand in (obj.get("scanid"), obj.get("scan_id"), obj.get("id")):
+        if cand:
+            print(cand)
+            raise SystemExit(0)
+    for key in ("items", "data"):
+        sub = obj.get(key)
+        if isinstance(sub, dict):
+            for cand in (sub.get("scanid"), sub.get("scan_id"), sub.get("id")):
+                if cand:
+                    print(cand)
+                    raise SystemExit(0)
+PY
+)
+                    [[ -n "${sid}" ]] && printf '%s\n' "${sid}" >> "${scanids_file}"
+                elif imunify-antivirus malware on-demand start --path="${target}" >/dev/null 2>&1; then
                     started_any=1
                 else
                     SCAN_ERRORS=$((SCAN_ERRORS + 1))
@@ -527,6 +704,7 @@ if [[ ${DB_ONLY} -eq 0 ]]; then
                 elapsed=0
                 idle_streak=0
                 unknown_streak=0
+                wait_ok=0
                 sleep 2
                 while true; do
                     poll_rc=0
@@ -538,6 +716,7 @@ if [[ ${DB_ONLY} -eq 0 ]]; then
                         unknown_streak=0
                         idle_streak=$((idle_streak + 1))
                         if [[ ${idle_streak} -ge 2 ]]; then
+                            wait_ok=1
                             break
                         fi
                         sleep 3
@@ -560,37 +739,131 @@ if [[ ${DB_ONLY} -eq 0 ]]; then
                     sleep 5
                     elapsed=$((elapsed + 5))
                 done
+
+                if [[ ${wait_ok} -eq 1 ]]; then
+                    done_json="${WORK_TMP}/ondemand_done.json"
+                    : > "${done_json}"
+                    chmod 600 "${done_json}"
+                    if ! imunify-antivirus malware on-demand list --limit 100 --json >"${done_json}" 2>/dev/null; then
+                        SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                        ERR_LINES+=("- Khong the doc danh sach ket qua job on-demand ImunifyAV.")
+                    else
+                        job_check_out=""
+                        job_check_rc=0
+                        job_check_out=$(python3 - "${done_json}" "${scanids_file}" "${targets_file}" "${scan_start_ts}" <<'PY'
+import json, sys
+
+done_path, sids_path, targets_path, start_ts = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+try:
+    with open(done_path, "r", encoding="utf-8", errors="ignore") as fh:
+        obj = json.load(fh)
+except Exception:
+    print("JOB_ERR: Loi phan tich JSON ket qua on-demand list.")
+    sys.exit(2)
+
+if isinstance(obj, dict):
+    items = obj.get("items")
+    if items is None:
+        items = obj.get("data")
+    if items is None:
+        items = []
+elif isinstance(obj, list):
+    items = obj
+else:
+    print("JOB_ERR: Cau truc JSON on-demand list khong hop le.")
+    sys.exit(2)
+
+with open(sids_path, "r", encoding="utf-8") as fh:
+    scanids = {ln.strip() for ln in fh if ln.strip()}
+with open(targets_path, "r", encoding="utf-8") as fh:
+    targets = {ln.strip().rstrip("/") for ln in fh if ln.strip()}
+
+ok_statuses = {"stopped", "completed"}
+matched = []
+for it in items:
+    if not isinstance(it, dict):
+        continue
+    sid = str(it.get("scanid") or it.get("scan_id") or it.get("id") or "")
+    path = str(it.get("path") or "").rstrip("/")
+    try:
+        created = int(float(it.get("created") or it.get("started") or 0))
+    except (ValueError, TypeError):
+        created = 0
+
+    if scanids and sid in scanids:
+        matched.append(it)
+    elif created >= start_ts - 5 and (not targets or path in targets):
+        matched.append(it)
+
+clean_ok = 0
+errs = []
+for it in matched:
+    path = str(it.get("path") or it.get("scanid") or "unknown")
+    st = str(it.get("scan_status") or it.get("status") or "unknown").lower()
+    err = it.get("error")
+    err_str = "" if err is None else str(err).strip()
+    if err_str or st not in ok_statuses:
+        errs.append(f"JOB_ERR: Job ImunifyAV loi tai {path} (status={st}, error={err_str or 'none'})")
+    else:
+        clean_ok += 1
+
+for e in errs:
+    print(e)
+if clean_ok == 0 and not errs:
+    print("JOB_ERR: Khong tim thay job on-demand nao hoan tat sach sau khi hang doi trong.")
+    sys.exit(1)
+if errs:
+    sys.exit(1)
+sys.exit(0)
+PY
+) || job_check_rc=$?
+                        if [[ ${job_check_rc} -ne 0 ]]; then
+                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                            if [[ -n "${job_check_out}" ]]; then
+                                while IFS= read -r jline; do
+                                    [[ -z "${jline}" ]] && continue
+                                    ERR_LINES+=("- ${jline#JOB_ERR: }")
+                                done <<< "${job_check_out}"
+                            else
+                                ERR_LINES+=("- Kiem tra ket qua job on-demand ImunifyAV that bai (exit ${job_check_rc}).")
+                            fi
+                        fi
+                    fi
+                fi
             fi
         fi
 
-        MAL_PAGES_FILE=$(umask 077 && mktemp /tmp/hostvn_imav_mal.XXXXXX) || {
-            SCAN_ERRORS=$((SCAN_ERRORS + 1))
-            ERR_LINES+=("- Khong the tao file tam doc danh sach malicious.")
-        }
+        mal_pages_file="${WORK_TMP}/mal_pages.ndjson"
+        : > "${mal_pages_file}"
+        chmod 600 "${mal_pages_file}"
 
-        if [[ -n "${MAL_PAGES_FILE}" ]]; then
-            offset=0
-            page=0
-            max_pages=50
-            while [[ ${page} -lt ${max_pages} ]]; do
-                page_json=""
-                if ! page_json=$(imunify-antivirus malware malicious list --limit 200 --offset "${offset}" --json 2>/dev/null); then
-                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                    ERR_LINES+=("- Khong the doc danh sach malicious tu ImunifyAV (offset=${offset}).")
-                    break
-                fi
+        offset=0
+        page=0
+        max_pages=50
+        while [[ ${page} -lt ${max_pages} ]]; do
+            page_file="${WORK_TMP}/mal_page_${page}.json"
+            : > "${page_file}"
+            chmod 600 "${page_file}"
+            if ! imunify-antivirus malware malicious list --limit 200 --offset "${offset}" --json >"${page_file}" 2>/dev/null; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- Khong the doc danh sach malicious tu ImunifyAV (offset=${offset}).")
+                break
+            fi
 
-                page_meta=""
-                page_rc=0
-                page_meta=$(IMAV_PAGE_JSON="${page_json}" IMAV_PAGES_FILE="${MAL_PAGES_FILE}" python3 - <<'PY'
-import json, os
+            page_meta=""
+            page_rc=0
+            page_meta=$(python3 - "${page_file}" "${mal_pages_file}" <<'PY'
+import json, sys
 
-raw = os.environ.get("IMAV_PAGE_JSON", "")
+page_path, out_path = sys.argv[1], sys.argv[2]
 try:
+    with open(page_path, "r", encoding="utf-8", errors="ignore") as fh:
+        raw = fh.read()
     obj = json.loads(raw) if raw.strip() else []
 except Exception:
     print("PARSE_ERROR")
-    raise SystemExit(0)
+    raise SystemExit(1)
 
 max_count = 0
 if isinstance(obj, dict):
@@ -610,9 +883,9 @@ else:
 
 if not isinstance(items, list):
     print("PARSE_ERROR")
-    raise SystemExit(0)
+    raise SystemExit(1)
 
-with open(os.environ["IMAV_PAGES_FILE"], "a", encoding="utf-8") as fh:
+with open(out_path, "a", encoding="utf-8") as fh:
     for it in items:
         if isinstance(it, dict):
             fh.write(json.dumps(it) + "\n")
@@ -620,37 +893,38 @@ with open(os.environ["IMAV_PAGES_FILE"], "a", encoding="utf-8") as fh:
 print(f"PAGE_LEN={len(items)} MAX_COUNT={max_count}")
 PY
 ) || page_rc=$?
-                if [[ ${page_rc} -ne 0 || ! "${page_meta}" =~ ^PAGE_LEN=([0-9]+)[[:space:]]+MAX_COUNT=([0-9]+)$ ]]; then
-                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                    ERR_LINES+=("- Loi phan tich JSON malicious list tu ImunifyAV (offset=${offset}).")
-                    break
-                fi
+            if [[ ${page_rc} -ne 0 || ! "${page_meta}" =~ ^PAGE_LEN=([0-9]+)[[:space:]]+MAX_COUNT=([0-9]+)$ ]]; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- Loi phan tich JSON malicious list tu ImunifyAV (offset=${offset}).")
+                break
+            fi
 
-                page_len="${BASH_REMATCH[1]}"
-                max_cnt="${BASH_REMATCH[2]}"
-                page=$((page + 1))
-                offset=$((offset + 200))
+            page_len="${BASH_REMATCH[1]}"
+            max_cnt="${BASH_REMATCH[2]}"
+            page=$((page + 1))
+            offset=$((offset + 200))
 
-                if [[ ${page_len} -lt 200 ]]; then
-                    break
-                fi
-                if [[ ${max_cnt} -gt 0 && ${offset} -ge ${max_cnt} ]]; then
-                    break
-                fi
-            done
+            if [[ ${page_len} -lt 200 ]]; then
+                break
+            fi
+            if [[ ${max_cnt} -gt 0 && ${offset} -ge ${max_cnt} ]]; then
+                break
+            fi
+        done
 
-            mal_parsed=""
-            mal_rc=0
-            mal_parsed=$(IMAV_PAGES_FILE="${MAL_PAGES_FILE}" IMAV_FILTER_PATH="${SCAN_PATH}" python3 - <<'PY'
-import json, os
+        mal_parsed=""
+        mal_rc=0
+        mal_parsed=$(python3 - "${mal_pages_file}" "${SCAN_PATH}" <<'PY'
+import json, sys
 
-flt = os.environ.get("IMAV_FILTER_PATH", "").rstrip("/")
+pages_path = sys.argv[1]
+flt = sys.argv[2].rstrip("/")
 ignored = {"cleaned", "ignored", "cleanup_done", "false_positive"}
 seen = set()
 findings = []
 total_active = 0
 
-with open(os.environ["IMAV_PAGES_FILE"], "r", encoding="utf-8") as fh:
+with open(pages_path, "r", encoding="utf-8") as fh:
     for line in fh:
         line = line.strip()
         if not line:
@@ -681,23 +955,22 @@ for ln in findings:
     print(ln)
 PY
 ) || mal_rc=$?
-            hdr_line=$(printf '%s\n' "${mal_parsed}" | head -n 1)
-            if [[ ${mal_rc} -ne 0 || ! "${hdr_line}" =~ ^COUNT=([0-9]+)[[:space:]]+TOTAL=([0-9]+)$ ]]; then
-                SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                ERR_LINES+=("- Loi tong hop danh sach malicious tu ImunifyAV.")
+        hdr_line=$(printf '%s\n' "${mal_parsed}" | head -n 1)
+        if [[ ${mal_rc} -ne 0 || ! "${hdr_line}" =~ ^COUNT=([0-9]+)[[:space:]]+TOTAL=([0-9]+)$ ]]; then
+            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+            ERR_LINES+=("- Loi tong hop danh sach malicious tu ImunifyAV.")
+        else
+            imav_cnt="${BASH_REMATCH[1]}"
+            imav_tot="${BASH_REMATCH[2]}"
+            TOTAL_FINDINGS=$((TOTAL_FINDINGS + imav_cnt))
+            mal_body=$(printf '%s\n' "${mal_parsed}" | tail -n +2)
+            if [[ -n "${SCAN_PATH}" ]]; then
+                IMAV_SECTION="[ImunifyAV] Tim thay ${imav_cnt} file nhiem trong ${SCAN_PATH} (tong active toan server: ${imav_tot})"
             else
-                imav_cnt="${BASH_REMATCH[1]}"
-                imav_tot="${BASH_REMATCH[2]}"
-                TOTAL_FINDINGS=$((TOTAL_FINDINGS + imav_cnt))
-                mal_body=$(printf '%s\n' "${mal_parsed}" | tail -n +2)
-                if [[ -n "${SCAN_PATH}" ]]; then
-                    IMAV_SECTION="[ImunifyAV] Tim thay ${imav_cnt} file nhiem trong ${SCAN_PATH} (tong active toan server: ${imav_tot})"
-                else
-                    IMAV_SECTION="[ImunifyAV] Tim thay ${imav_cnt} file nhiem"
-                fi
-                if [[ -n "${mal_body}" ]]; then
-                    IMAV_SECTION="${IMAV_SECTION}"$'\n'"${mal_body}"
-                fi
+                IMAV_SECTION="[ImunifyAV] Tim thay ${imav_cnt} file nhiem"
+            fi
+            if [[ -n "${mal_body}" ]]; then
+                IMAV_SECTION="${IMAV_SECTION}"$'\n'"${mal_body}"
             fi
         fi
     fi
@@ -709,11 +982,12 @@ fi
 if [[ -z "${SCAN_PATH}" || ${DB_ONLY} -eq 1 ]]; then
     DB_FINDINGS=()
     UPLOAD_PHP_FINDINGS=()
+    declare -A AUDITED_SITES=()
 
     baseline_valid=0
-    if [[ -r "${BASELINE_FILE}" ]] && BASELINE_PATH="${BASELINE_FILE}" python3 - <<'PY' >/dev/null 2>&1
-import json, os
-with open(os.environ["BASELINE_PATH"], "r", encoding="utf-8") as fh:
+    if [[ -r "${BASELINE_FILE}" ]] && python3 - "${BASELINE_FILE}" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
     obj = json.load(fh)
 assert isinstance(obj, dict) and isinstance(obj.get("sites"), dict)
 for dom, entry in obj["sites"].items():
@@ -734,50 +1008,68 @@ PY
     if _db_auth_init; then
         for conf in /var/hostvn/users/.*.conf; do
             [[ -f "${conf}" ]] || continue
+            u=$(_read_conf_val "${conf}" "username" || true)
             d=$(_read_conf_val "${conf}" "domain" || true)
             if [[ -z "${d}" ]]; then
                 d=$(basename "${conf}")
                 d="${d#.}"
                 d="${d%.conf}"
             fi
+            wp_cfg=""
+            wp_cfg=$(_find_wp_config "${u}" "${d}" || true)
+            [[ -z "${wp_cfg}" ]] && continue
+
             db=$(_read_conf_val "${conf}" "db_name" || true)
             if [[ -z "${db}" || ! "${db}" =~ ^[a-zA-Z0-9._-]+$ || "${db}" == "." || "${db}" == ".." ]]; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- [${d}] Website WordPress thieu hoac sai db_name trong ${conf}.")
                 continue
             fi
 
-            q_out=""
-            q_rc=0
-            q_out=$(_find_wp_users_table "${db}") || q_rc=$?
-            if [[ ${q_rc} -ne 0 ]]; then
+            prefix=""
+            if ! prefix=$(_parse_wp_table_prefix "${wp_cfg}"); then
                 SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                ERR_LINES+=("- [${d}] Loi truy van information_schema (${db}): ${q_out}")
+                ERR_LINES+=("- [${d}] Khong the doc \$table_prefix hop le tu ${wp_cfg}.")
                 continue
             fi
-            users_tbl=$(printf '%s\n' "${q_out}" | head -n 1)
-            if [[ -z "${users_tbl}" || ! "${users_tbl}" =~ ^[a-zA-Z0-9_]+$ ]]; then
+
+            vt_rc=0
+            _verify_wp_tables "${db}" "${prefix}" || vt_rc=$?
+            if [[ ${vt_rc} -eq 2 ]]; then
+                sql_err=$(tr '\n' ' ' < "${WORK_TMP}/sql.err" 2>/dev/null || true)
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- [${d}] Loi truy van information_schema (${db}): ${sql_err}")
+                continue
+            elif [[ ${vt_rc} -ne 0 ]]; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- [${d}] Thieu bang WordPress (${prefix}users/${prefix}usermeta/${prefix}posts) trong DB ${db}.")
                 continue
             fi
-            prefix="${users_tbl%users}"
+
+            AUDITED_SITES["${d}"]=1
 
             # 1a. Admin baseline diff (when baseline is valid)
             if [[ ${baseline_valid} -eq 1 ]]; then
-                adm_out=""
+                adm_file="${WORK_TMP}/adm_rows.tsv"
                 adm_rc=0
-                adm_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-                    "SELECT u.ID, u.user_login, u.user_email, u.user_registered, SHA2(u.user_pass, 256) FROM \`${db}\`.\`${prefix}users\` u INNER JOIN \`${db}\`.\`${prefix}usermeta\` um ON u.ID = um.user_id AND um.meta_key = '${prefix}capabilities' WHERE um.meta_value LIKE '%administrator%' ORDER BY u.ID ASC;" 2>&1) || adm_rc=$?
+                "${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+                    "SELECT u.ID, u.user_login, u.user_email, u.user_registered, SHA2(u.user_pass, 256) FROM \`${db}\`.\`${prefix}users\` u INNER JOIN \`${db}\`.\`${prefix}usermeta\` um ON u.ID = um.user_id AND um.meta_key = '${prefix}capabilities' WHERE um.meta_value LIKE '%administrator%' ORDER BY u.ID ASC;" \
+                    >"${adm_file}" 2>"${WORK_TMP}/sql.err" || adm_rc=$?
                 if [[ ${adm_rc} -ne 0 ]]; then
+                    sql_err=$(tr '\n' ' ' < "${WORK_TMP}/sql.err" 2>/dev/null || true)
                     SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                    ERR_LINES+=("- [${d}] Loi truy van danh sach admin (${db}): ${adm_out}")
+                    ERR_LINES+=("- [${d}] Loi truy van danh sach admin (${db}): ${sql_err}")
                 else
+                    chmod 600 "${adm_file}"
                     diff_out=""
                     diff_rc=0
-                    diff_out=$(BASELINE_PATH="${BASELINE_FILE}" SITE_DOMAIN="${d}" ADM_ROWS="${adm_out}" python3 - <<'PY'
-import json, os, sys
+                    diff_out=$(python3 - "${BASELINE_FILE}" "${d}" "${adm_file}" <<'PY'
+import json, sys
 
-with open(os.environ["BASELINE_PATH"], "r", encoding="utf-8") as fh:
+baseline_path, dom, adm_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(baseline_path, "r", encoding="utf-8") as fh:
     base = json.load(fh)
 
-dom = os.environ["SITE_DOMAIN"]
 sites = base.get("sites")
 if not isinstance(sites, dict):
     sys.exit(2)
@@ -795,28 +1087,29 @@ for a in admins_list:
         sys.exit(2)
     base_by_id[int(a["id"])] = a
 
-for line in os.environ.get("ADM_ROWS", "").splitlines():
-    line = line.rstrip("\r\n")
-    if not line:
-        continue
-    parts = line.split("\t")
-    if len(parts) < 5:
-        sys.exit(3)
-    uid = int(parts[0])
-    ulogin, uemail, ureg, upass_sha = parts[1], parts[2], parts[3], parts[4]
-    if uid not in base_by_id:
-        print(f"- [{dom}] Admin moi ngoai baseline: ID={uid} user={ulogin} email={uemail} reg={ureg}")
-    else:
-        b = base_by_id[uid]
-        diffs = []
-        if str(b.get("user_login", "")) != ulogin:
-            diffs.append("user_login")
-        if str(b.get("user_email", "")) != uemail:
-            diffs.append("user_email")
-        if str(b.get("pass_sha256", "")) != upass_sha:
-            diffs.append("password")
-        if diffs:
-            print(f"- [{dom}] Admin thay doi thong tin/mat khau so voi baseline: ID={uid} user={ulogin} email={uemail} ({','.join(diffs)})")
+with open(adm_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\r\n")
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 5:
+            sys.exit(3)
+        uid = int(parts[0])
+        ulogin, uemail, ureg, upass_sha = parts[1], parts[2], parts[3], parts[4]
+        if uid not in base_by_id:
+            print(f"- [{dom}] Admin moi ngoai baseline: ID={uid} user={ulogin} email={uemail} reg={ureg}")
+        else:
+            b = base_by_id[uid]
+            diffs = []
+            if str(b.get("user_login", "")) != ulogin:
+                diffs.append("user_login")
+            if str(b.get("user_email", "")) != uemail:
+                diffs.append("user_email")
+            if str(b.get("pass_sha256", "")) != upass_sha:
+                diffs.append("password")
+            if diffs:
+                print(f"- [{dom}] Admin thay doi thong tin/mat khau so voi baseline: ID={uid} user={ulogin} email={uemail} ({','.join(diffs)})")
 PY
 ) || diff_rc=$?
                     if [[ ${diff_rc} -ne 0 ]]; then
@@ -834,10 +1127,12 @@ PY
             loc_out=""
             loc_rc=0
             loc_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-                "SELECT ID, user_login, user_email, user_registered FROM \`${db}\`.\`${prefix}users\` WHERE user_email LIKE '%local.invalid%';" 2>&1) || loc_rc=$?
+                "SELECT ID, user_login, user_email, user_registered FROM \`${db}\`.\`${prefix}users\` WHERE user_email LIKE '%local.invalid%';" \
+                2>"${WORK_TMP}/sql.err") || loc_rc=$?
             if [[ ${loc_rc} -ne 0 ]]; then
+                sql_err=$(tr '\n' ' ' < "${WORK_TMP}/sql.err" 2>/dev/null || true)
                 SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                ERR_LINES+=("- [${d}] Loi truy van user_email local.invalid (${db}): ${loc_out}")
+                ERR_LINES+=("- [${d}] Loi truy van user_email local.invalid (${db}): ${sql_err}")
             else
                 while IFS=$'\t' read -r uid ulogin uemail ureg; do
                     [[ -z "${uid}" ]] && continue
@@ -849,10 +1144,12 @@ PY
             css_out=""
             css_rc=0
             css_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-                "SELECT ID, post_title, post_modified FROM \`${db}\`.\`${prefix}posts\` WHERE post_type = 'custom_css' AND post_content LIKE '%tr#user%';" 2>&1) || css_rc=$?
+                "SELECT ID, post_title, post_modified FROM \`${db}\`.\`${prefix}posts\` WHERE post_type = 'custom_css' AND post_content LIKE '%tr#user%';" \
+                2>"${WORK_TMP}/sql.err") || css_rc=$?
             if [[ ${css_rc} -ne 0 ]]; then
+                sql_err=$(tr '\n' ' ' < "${WORK_TMP}/sql.err" 2>/dev/null || true)
                 SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                ERR_LINES+=("- [${d}] Loi truy van custom_css (${db}): ${css_out}")
+                ERR_LINES+=("- [${d}] Loi truy van custom_css (${db}): ${sql_err}")
             else
                 while IFS=$'\t' read -r pid ptitle pmod; do
                     [[ -z "${pid}" ]] && continue
@@ -864,10 +1161,12 @@ PY
             spam_out=""
             spam_rc=0
             spam_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-                "SELECT ID, post_title, post_date FROM \`${db}\`.\`${prefix}posts\` WHERE post_status = 'publish' AND post_date >= NOW() - INTERVAL 48 HOUR AND (post_title REGEXP '1xbet|melbet|mostbet|nika casino|playjonny|spinrise|spinsy|spingreen|nbajee' OR post_content REGEXP '1xbet|melbet|mostbet|nika casino|playjonny|spinrise|spinsy|spingreen|nbajee');" 2>&1) || spam_rc=$?
+                "SELECT ID, post_title, post_date FROM \`${db}\`.\`${prefix}posts\` WHERE post_status = 'publish' AND post_date >= NOW() - INTERVAL 48 HOUR AND (post_title REGEXP '1xbet|melbet|mostbet|nika casino|playjonny|spinrise|spinsy|spingreen|nbajee' OR post_content REGEXP '1xbet|melbet|mostbet|nika casino|playjonny|spinrise|spinsy|spingreen|nbajee');" \
+                2>"${WORK_TMP}/sql.err") || spam_rc=$?
             if [[ ${spam_rc} -ne 0 ]]; then
+                sql_err=$(tr '\n' ' ' < "${WORK_TMP}/sql.err" 2>/dev/null || true)
                 SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                ERR_LINES+=("- [${d}] Loi truy van bai viet spam (${db}): ${spam_out}")
+                ERR_LINES+=("- [${d}] Loi truy van bai viet spam (${db}): ${sql_err}")
             else
                 while IFS=$'\t' read -r pid ptitle pdate; do
                     [[ -z "${pid}" ]] && continue
@@ -875,6 +1174,39 @@ PY
                 done <<< "${spam_out}"
             fi
         done
+
+        # Verify every site in baseline was actually audited
+        if [[ ${baseline_valid} -eq 1 ]]; then
+            audited_file="${WORK_TMP}/audited_sites.txt"
+            : > "${audited_file}"
+            chmod 600 "${audited_file}"
+            for adom in "${!AUDITED_SITES[@]}"; do
+                printf '%s\n' "${adom}" >> "${audited_file}"
+            done
+            missing_out=""
+            missing_rc=0
+            missing_out=$(python3 - "${BASELINE_FILE}" "${audited_file}" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    base = json.load(fh)
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    audited = {ln.strip() for ln in fh if ln.strip()}
+for dom in sorted(base.get("sites", {}).keys()):
+    if dom not in audited:
+        print(dom)
+PY
+) || missing_rc=$?
+            if [[ ${missing_rc} -ne 0 ]]; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- Loi kiem tra danh sach site trong baseline.")
+            elif [[ -n "${missing_out}" ]]; then
+                while IFS= read -r mdom; do
+                    [[ -z "${mdom}" ]] && continue
+                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                    ERR_LINES+=("- Site co trong baseline nhung khong duoc audit: ${mdom}")
+                done <<< "${missing_out}"
+            fi
+        fi
     else
         SCAN_ERRORS=$((SCAN_ERRORS + 1))
         ERR_LINES+=("- Khong the ket noi MariaDB/MySQL de kiem tra WordPress DB.")
