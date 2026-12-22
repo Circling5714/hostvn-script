@@ -15,18 +15,27 @@ set -u
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
 
+BASELINE_FILE="/var/hostvn/.imav_admin_baseline.json"
+IMAV_TG_CONF="/var/hostvn/.imav_telegram.conf"
+MAIN_TG_CONF="/var/hostvn/.telegram_bot.conf"
+
 MANUAL=0
 NO_SCAN=0
 DB_ONLY=0
 TEST_TELEGRAM=0
+INIT_BASELINE=0
 SCAN_PATH=""
 
 DB_CLIENT=""
 DB_AUTH=()
 DB_AUTH_FILE=""
+MAL_PAGES_FILE=""
+TMP_BASELINE_FILE=""
 
 TG_TOKEN=""
 TG_CHAT_IDS=""
+TG_SEND_FAILED=0
+HEARTBEAT_URL=""
 
 SCAN_ERRORS=0
 TOTAL_FINDINGS=0
@@ -36,12 +45,20 @@ _cleanup() {
         rm -f "${DB_AUTH_FILE}"
         DB_AUTH_FILE=""
     fi
+    if [[ -n "${MAL_PAGES_FILE:-}" ]]; then
+        rm -f "${MAL_PAGES_FILE}"
+        MAL_PAGES_FILE=""
+    fi
+    if [[ -n "${TMP_BASELINE_FILE:-}" ]]; then
+        rm -f "${TMP_BASELINE_FILE}"
+        TMP_BASELINE_FILE=""
+    fi
 }
 trap _cleanup EXIT
 
 _usage() {
     cat <<'EOF'
-Usage: imav_scan_alert [--manual] [--no-scan] [--db-only] [--test-telegram] [--path <dir>]
+Usage: imav_scan_alert [--manual] [--no-scan] [--db-only] [--test-telegram] [--init-baseline] [--path <dir>]
 EOF
 }
 
@@ -61,6 +78,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --test-telegram)
             TEST_TELEGRAM=1
+            shift
+            ;;
+        --init-baseline)
+            INIT_BASELINE=1
             shift
             ;;
         --path)
@@ -125,7 +146,7 @@ _load_telegram_creds() {
     TG_TOKEN=""
     TG_CHAT_IDS=""
     local f tok cids
-    for f in /var/hostvn/.imav_telegram.conf /var/hostvn/.telegram_bot.conf; do
+    for f in "${IMAV_TG_CONF}" "${MAIN_TG_CONF}"; do
         [[ -r "${f}" ]] || continue
         tok=$(_read_conf_val "${f}" "BOT_TOKEN" || true)
         cids=$(_read_conf_val "${f}" "ALLOWED_CHAT_IDS" || true)
@@ -201,7 +222,7 @@ SERVER_IP=$(_get_host_ip)
 
 if [[ ${TEST_TELEGRAM} -eq 1 ]]; then
     if ! _load_telegram_creds; then
-        echo "Chua cau hinh Telegram (/var/hostvn/.imav_telegram.conf hoac /var/hostvn/.telegram_bot.conf)." >&2
+        echo "Chua cau hinh Telegram (${IMAV_TG_CONF} hoac ${MAIN_TG_CONF})." >&2
         exit 1
     fi
     test_msg="[HostVN] Test canh bao ImunifyAV tu ${HOST_NAME} (${SERVER_IP})"
@@ -254,57 +275,207 @@ _db_auth_init() {
     return 0
 }
 
-_imav_is_scanning() {
-    local status_json="" list_json=""
-    status_json=$(imunify-antivirus malware on-demand status --json 2>/dev/null || true)
-    list_json=$(imunify-antivirus malware on-demand list --json 2>/dev/null || true)
+# --------------------------------------------------------------------------- #
+# Mode: --init-baseline (never pings heartbeat)
+# --------------------------------------------------------------------------- #
+if [[ ${INIT_BASELINE} -eq 1 ]]; then
+    if ! _db_auth_init; then
+        echo "Loi: Khong the ket noi MariaDB/MySQL de khoi tao baseline admin." >&2
+        exit 1
+    fi
 
-    IMAV_STATUS_JSON="${status_json}" IMAV_LIST_JSON="${list_json}" python3 - <<'PY'
+    raw_rows=""
+    for conf in /var/hostvn/users/.*.conf; do
+        [[ -f "${conf}" ]] || continue
+        d=$(_read_conf_val "${conf}" "domain" || true)
+        if [[ -z "${d}" ]]; then
+            d=$(basename "${conf}")
+            d="${d#.}"
+            d="${d%.conf}"
+        fi
+        db=$(_read_conf_val "${conf}" "db_name" || true)
+        if [[ -z "${db}" || ! "${db}" =~ ^[a-zA-Z0-9._-]+$ || "${db}" == "." || "${db}" == ".." ]]; then
+            continue
+        fi
+
+        q_out=""
+        q_rc=0
+        q_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='${db}' AND TABLE_NAME LIKE '%\\_users' LIMIT 1;" 2>&1) || q_rc=$?
+        if [[ ${q_rc} -ne 0 ]]; then
+            echo "Loi truy van information_schema cho ${d} (${db}): ${q_out}" >&2
+            exit 1
+        fi
+        users_tbl=$(printf '%s\n' "${q_out}" | head -n 1)
+        if [[ -z "${users_tbl}" || ! "${users_tbl}" =~ ^[a-zA-Z0-9_]+$ ]]; then
+            continue
+        fi
+        prefix="${users_tbl%users}"
+
+        adm_out=""
+        adm_rc=0
+        adm_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+            "SELECT u.ID, u.user_login, u.user_email, u.user_registered, SHA2(u.user_pass, 256) FROM \`${db}\`.\`${prefix}users\` u INNER JOIN \`${db}\`.\`${prefix}usermeta\` um ON u.ID = um.user_id AND um.meta_key = '${prefix}capabilities' WHERE um.meta_value LIKE '%administrator%' ORDER BY u.ID ASC;" 2>&1) || adm_rc=$?
+        if [[ ${adm_rc} -ne 0 ]]; then
+            echo "Loi truy van admin cho ${d} (${db}): ${adm_out}" >&2
+            exit 1
+        fi
+
+        # Record site even if 0 admins so baseline tracks the site explicitly
+        raw_rows="${raw_rows}SITE"$'\t'"${d}"$'\t'"${db}"$'\n'
+        while IFS=$'\t' read -r uid ulogin uemail ureg upass_sha; do
+            [[ -z "${uid}" ]] && continue
+            raw_rows="${raw_rows}ADMIN"$'\t'"${d}"$'\t'"${db}"$'\t'"${uid}"$'\t'"${ulogin}"$'\t'"${uemail}"$'\t'"${ureg}"$'\t'"${upass_sha}"$'\n'
+        done <<< "${adm_out}"
+    done
+
+    TMP_BASELINE_FILE=$(umask 077 && mktemp /var/hostvn/.imav_admin_baseline.XXXXXX) || {
+        echo "Loi: Khong the tao file tam baseline." >&2
+        exit 1
+    }
+
+    if ! BASELINE_TMP="${TMP_BASELINE_FILE}" RAW_ROWS="${raw_rows}" python3 - <<'PY'
+import datetime, json, os
+
+sites = {}
+for line in os.environ.get("RAW_ROWS", "").splitlines():
+    line = line.rstrip("\r\n")
+    if not line:
+        continue
+    parts = line.split("\t")
+    kind = parts[0]
+    if kind == "SITE" and len(parts) >= 3:
+        dom, db = parts[1], parts[2]
+        sites.setdefault(dom, {"db": db, "admins": []})
+    elif kind == "ADMIN" and len(parts) >= 8:
+        dom, db, uid, ulogin, uemail, ureg, upass_sha = parts[1:8]
+        sites.setdefault(dom, {"db": db, "admins": []})
+        sites[dom]["admins"].append({
+            "id": int(uid),
+            "user_login": ulogin,
+            "user_email": uemail,
+            "pass_sha256": upass_sha,
+        })
+        print(f"  [{dom}] ID={uid} user={ulogin} email={uemail} reg={ureg}")
+
+payload = {
+    "created_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "sites": sites,
+}
+with open(os.environ["BASELINE_TMP"], "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+print(f"Da ghi baseline cho {len(sites)} website WordPress.")
+PY
+    then
+        echo "Loi: Khong the tao JSON baseline." >&2
+        exit 1
+    fi
+
+    chown root:root "${TMP_BASELINE_FILE}" 2>/dev/null || true
+    if ! chmod 600 "${TMP_BASELINE_FILE}" || ! mv -f "${TMP_BASELINE_FILE}" "${BASELINE_FILE}"; then
+        echo "Loi: Khong the luu ${BASELINE_FILE}." >&2
+        exit 1
+    fi
+    TMP_BASELINE_FILE=""
+    echo "Da luu baseline tai: ${BASELINE_FILE} (chmod 600)"
+    exit 0
+fi
+
+_imav_is_scanning() {
+    local status_json="" list_json="" st_rc=0 ls_rc=0
+    status_json=$(imunify-antivirus malware on-demand status --json 2>/dev/null) || st_rc=$?
+    list_json=$(imunify-antivirus malware on-demand list --json 2>/dev/null) || ls_rc=$?
+    if [[ ${st_rc} -ne 0 ]]; then status_json=""; fi
+    if [[ ${ls_rc} -ne 0 ]]; then list_json=""; fi
+    if [[ -z "${status_json}" && -z "${list_json}" ]]; then
+        return 2
+    fi
+
+    local py_rc=0
+    IMAV_STATUS_JSON="${status_json}" IMAV_LIST_JSON="${list_json}" python3 - <<'PY' || py_rc=$?
 import json, os, sys
 
 active_states = {"running", "queued", "in_progress", "pending", "started", "scanning"}
 
-def has_active(raw):
-    if not raw or not raw.strip():
+def is_positive_int(val):
+    try:
+        return int(val or 0) > 0
+    except (ValueError, TypeError):
         return False
+
+def item_active(it):
+    if not isinstance(it, dict):
+        return False
+    if str(it.get("status", "")).lower() in active_states:
+        return True
+    if it.get("is_running") is True or it.get("running") is True:
+        return True
+    if is_positive_int(it.get("queued")):
+        return True
+    return False
+
+def inspect_json(raw):
+    # Returns (valid_json, is_active)
+    if not raw or not raw.strip():
+        return (False, False)
     try:
         obj = json.loads(raw)
     except Exception:
-        return False
+        return (False, False)
     if isinstance(obj, dict):
-        st = str(obj.get("status", "")).lower()
-        if st in active_states:
-            return True
-        if obj.get("is_running") is True or obj.get("running") is True:
-            return True
-        items = obj.get("items") or obj.get("data") or []
+        if item_active(obj):
+            return (True, True)
+        items = obj.get("items")
+        if items is None:
+            items = obj.get("data")
         if isinstance(items, dict):
-            st2 = str(items.get("status", "")).lower()
-            if st2 in active_states:
-                return True
-            items = items.get("items") or []
-        if isinstance(items, list):
+            if item_active(items):
+                return (True, True)
+            sub = items.get("items")
+            if isinstance(sub, list):
+                for it in sub:
+                    if item_active(it):
+                        return (True, True)
+        elif isinstance(items, list):
             for it in items:
-                if isinstance(it, dict) and str(it.get("status", "")).lower() in active_states:
-                    return True
+                if item_active(it):
+                    return (True, True)
+        return (True, False)
     elif isinstance(obj, list):
         for it in obj:
-            if isinstance(it, dict) and str(it.get("status", "")).lower() in active_states:
-                return True
-    return False
+            if item_active(it):
+                return (True, True)
+        return (True, False)
+    return (False, False)
 
-if has_active(os.environ.get("IMAV_STATUS_JSON", "")) or has_active(os.environ.get("IMAV_LIST_JSON", "")):
+v1, a1 = inspect_json(os.environ.get("IMAV_STATUS_JSON", ""))
+v2, a2 = inspect_json(os.environ.get("IMAV_LIST_JSON", ""))
+if a1 or a2:
     sys.exit(0)
+if not v1 and not v2:
+    sys.exit(2)
 sys.exit(1)
 PY
+    return ${py_rc}
 }
 
 IMAV_SECTION=""
 DB_SECTION=""
 ERR_LINES=()
 
+# Load optional HEARTBEAT_URL
+if [[ -r "${IMAV_TG_CONF}" ]]; then
+    HEARTBEAT_URL=$(_read_conf_val "${IMAV_TG_CONF}" "HEARTBEAT_URL" || true)
+    if [[ -n "${HEARTBEAT_URL}" && ! "${HEARTBEAT_URL}" =~ ^https?://[^[:space:]]+$ ]]; then
+        SCAN_ERRORS=$((SCAN_ERRORS + 1))
+        ERR_LINES+=("- HEARTBEAT_URL trong ${IMAV_TG_CONF} khong hop le (phai bat dau bang http:// hoac https://).")
+        HEARTBEAT_URL=""
+    fi
+fi
+
 # --------------------------------------------------------------------------- #
-# Part 1: ImunifyAV Scan & Malicious List
+# Part 1: ImunifyAV Scan & Malicious List (paginated)
 # --------------------------------------------------------------------------- #
 if [[ ${DB_ONLY} -eq 0 ]]; then
     if ! command -v imunify-antivirus >/dev/null 2>&1; then
@@ -349,8 +520,33 @@ if [[ ${DB_ONLY} -eq 0 ]]; then
             if [[ ${started_any} -eq 1 ]]; then
                 timeout_sec="${IMAV_SCAN_TIMEOUT:-3600}"
                 elapsed=0
+                idle_streak=0
+                unknown_streak=0
                 sleep 2
-                while _imav_is_scanning; do
+                while true; do
+                    poll_rc=0
+                    _imav_is_scanning || poll_rc=$?
+                    if [[ ${poll_rc} -eq 0 ]]; then
+                        idle_streak=0
+                        unknown_streak=0
+                    elif [[ ${poll_rc} -eq 1 ]]; then
+                        unknown_streak=0
+                        idle_streak=$((idle_streak + 1))
+                        if [[ ${idle_streak} -ge 2 ]]; then
+                            break
+                        fi
+                        sleep 3
+                        elapsed=$((elapsed + 3))
+                        continue
+                    else
+                        idle_streak=0
+                        unknown_streak=$((unknown_streak + 1))
+                        if [[ ${unknown_streak} -ge 3 ]]; then
+                            SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                            ERR_LINES+=("- Khong the doc trang thai hang doi ImunifyAV sau 3 lan thu lien tiep.")
+                            break
+                        fi
+                    fi
                     if [[ ${elapsed} -ge ${timeout_sec} ]]; then
                         SCAN_ERRORS=$((SCAN_ERRORS + 1))
                         ERR_LINES+=("- Het thoi gian cho quet ImunifyAV (${timeout_sec}s).")
@@ -362,64 +558,131 @@ if [[ ${DB_ONLY} -eq 0 ]]; then
             fi
         fi
 
-        mal_json=""
-        if ! mal_json=$(imunify-antivirus malware malicious list --limit 200 --json 2>/dev/null); then
+        MAL_PAGES_FILE=$(umask 077 && mktemp /tmp/hostvn_imav_mal.XXXXXX) || {
             SCAN_ERRORS=$((SCAN_ERRORS + 1))
-            ERR_LINES+=("- Khong the doc danh sach malicious tu ImunifyAV.")
-        else
-            mal_parsed=$(IMAV_MAL_JSON="${mal_json}" IMAV_FILTER_PATH="${SCAN_PATH}" python3 - <<'PY'
+            ERR_LINES+=("- Khong the tao file tam doc danh sach malicious.")
+        }
+
+        if [[ -n "${MAL_PAGES_FILE}" ]]; then
+            offset=0
+            page=0
+            max_pages=50
+            while [[ ${page} -lt ${max_pages} ]]; do
+                page_json=""
+                if ! page_json=$(imunify-antivirus malware malicious list --limit 200 --offset "${offset}" --json 2>/dev/null); then
+                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                    ERR_LINES+=("- Khong the doc danh sach malicious tu ImunifyAV (offset=${offset}).")
+                    break
+                fi
+
+                page_meta=""
+                page_rc=0
+                page_meta=$(IMAV_PAGE_JSON="${page_json}" IMAV_PAGES_FILE="${MAL_PAGES_FILE}" python3 - <<'PY'
 import json, os
 
-raw = os.environ.get("IMAV_MAL_JSON", "")
-flt = os.environ.get("IMAV_FILTER_PATH", "").rstrip("/")
-ignored = {"cleaned", "ignored", "cleanup_done", "false_positive"}
-
+raw = os.environ.get("IMAV_PAGE_JSON", "")
 try:
     obj = json.loads(raw) if raw.strip() else []
 except Exception:
     print("PARSE_ERROR")
     raise SystemExit(0)
 
+max_count = 0
 if isinstance(obj, dict):
     items = obj.get("items")
     if items is None:
         items = obj.get("data")
     if items is None:
         items = []
+    try:
+        max_count = int(obj.get("max_count") or obj.get("total") or 0)
+    except (ValueError, TypeError):
+        max_count = 0
 elif isinstance(obj, list):
     items = obj
 else:
     items = []
 
+if not isinstance(items, list):
+    print("PARSE_ERROR")
+    raise SystemExit(0)
+
+with open(os.environ["IMAV_PAGES_FILE"], "a", encoding="utf-8") as fh:
+    for it in items:
+        if isinstance(it, dict):
+            fh.write(json.dumps(it) + "\n")
+
+print(f"PAGE_LEN={len(items)} MAX_COUNT={max_count}")
+PY
+) || page_rc=$?
+                if [[ ${page_rc} -ne 0 || ! "${page_meta}" =~ ^PAGE_LEN=([0-9]+)[[:space:]]+MAX_COUNT=([0-9]+)$ ]]; then
+                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                    ERR_LINES+=("- Loi phan tich JSON malicious list tu ImunifyAV (offset=${offset}).")
+                    break
+                fi
+
+                page_len="${BASH_REMATCH[1]}"
+                max_cnt="${BASH_REMATCH[2]}"
+                page=$((page + 1))
+                offset=$((offset + 200))
+
+                if [[ ${page_len} -lt 200 ]]; then
+                    break
+                fi
+                if [[ ${max_cnt} -gt 0 && ${offset} -ge ${max_cnt} ]]; then
+                    break
+                fi
+            done
+
+            mal_parsed=""
+            mal_rc=0
+            mal_parsed=$(IMAV_PAGES_FILE="${MAL_PAGES_FILE}" IMAV_FILTER_PATH="${SCAN_PATH}" python3 - <<'PY'
+import json, os
+
+flt = os.environ.get("IMAV_FILTER_PATH", "").rstrip("/")
+ignored = {"cleaned", "ignored", "cleanup_done", "false_positive"}
+seen = set()
 findings = []
 total_active = 0
-for it in items:
-    if not isinstance(it, dict):
-        continue
-    st = str(it.get("status", "unknown"))
-    if st.lower() in ignored:
-        continue
-    fpath = str(it.get("file") or it.get("path") or it.get("filename") or "unknown")
-    total_active += 1
-    if flt and not (fpath == flt or fpath.startswith(flt + "/")):
-        continue
-    sig = str(it.get("type") or it.get("signature") or it.get("malware_type") or it.get("reason") or "malware")
-    findings.append(f"- {fpath} [{sig}] ({st})")
+
+with open(os.environ["IMAV_PAGES_FILE"], "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            it = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(it, dict):
+            continue
+        fpath = str(it.get("file") or it.get("path") or it.get("filename") or "unknown")
+        key = (str(it.get("id", "")), fpath)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        st = str(it.get("status", "unknown"))
+        if st.lower() in ignored:
+            continue
+        total_active += 1
+        if flt and not (fpath == flt or fpath.startswith(flt + "/")):
+            continue
+        sig = str(it.get("type") or it.get("signature") or it.get("malware_type") or it.get("reason") or "malware")
+        findings.append(f"- {fpath} [{sig}] ({st})")
 
 print(f"COUNT={len(findings)} TOTAL={total_active}")
-for line in findings:
-    print(line)
+for ln in findings:
+    print(ln)
 PY
-)
-            if [[ "${mal_parsed}" == "PARSE_ERROR" ]]; then
+) || mal_rc=$?
+            hdr_line=$(printf '%s\n' "${mal_parsed}" | head -n 1)
+            if [[ ${mal_rc} -ne 0 || ! "${hdr_line}" =~ ^COUNT=([0-9]+)[[:space:]]+TOTAL=([0-9]+)$ ]]; then
                 SCAN_ERRORS=$((SCAN_ERRORS + 1))
-                ERR_LINES+=("- Loi phan tich JSON malicious list tu ImunifyAV.")
+                ERR_LINES+=("- Loi tong hop danh sach malicious tu ImunifyAV.")
             else
-                hdr_line=$(printf '%s\n' "${mal_parsed}" | head -n 1)
-                imav_cnt=$(printf '%s' "${hdr_line}" | sed -n 's/^COUNT=\([0-9]*\).*/\1/p')
-                imav_tot=$(printf '%s' "${hdr_line}" | sed -n 's/.*TOTAL=\([0-9]*\).*/\1/p')
-                imav_cnt="${imav_cnt:-0}"
-                imav_tot="${imav_tot:-0}"
+                imav_cnt="${BASH_REMATCH[1]}"
+                imav_tot="${BASH_REMATCH[2]}"
                 TOTAL_FINDINGS=$((TOTAL_FINDINGS + imav_cnt))
                 mal_body=$(printf '%s\n' "${mal_parsed}" | tail -n +2)
                 if [[ -n "${SCAN_PATH}" ]]; then
@@ -436,11 +699,32 @@ PY
 fi
 
 # --------------------------------------------------------------------------- #
-# Part 2: WordPress DB Security Audit + Recent uploads/ PHP Check
+# Part 2: WordPress DB Security Audit + uploads/ & mu-plugins/ File Scan
 # --------------------------------------------------------------------------- #
 if [[ -z "${SCAN_PATH}" || ${DB_ONLY} -eq 1 ]]; then
     DB_FINDINGS=()
     UPLOAD_PHP_FINDINGS=()
+
+    baseline_valid=0
+    if [[ -r "${BASELINE_FILE}" ]] && BASELINE_PATH="${BASELINE_FILE}" python3 - <<'PY' >/dev/null 2>&1
+import json, os
+with open(os.environ["BASELINE_PATH"], "r", encoding="utf-8") as fh:
+    obj = json.load(fh)
+assert isinstance(obj, dict) and isinstance(obj.get("sites"), dict)
+for dom, entry in obj["sites"].items():
+    assert isinstance(dom, str) and isinstance(entry, dict)
+    admins = entry.get("admins")
+    assert isinstance(admins, list)
+    for a in admins:
+        assert isinstance(a, dict) and "id" in a
+        int(a["id"])
+PY
+    then
+        baseline_valid=1
+    else
+        SCAN_ERRORS=$((SCAN_ERRORS + 1))
+        ERR_LINES+=("- Baseline admin chua duoc khoi tao hoac bi hong (${BASELINE_FILE}). Hay ra soat admin va chay: /var/hostvn/menu/cronjob/imav_scan_alert --init-baseline")
+    fi
 
     if _db_auth_init; then
         for conf in /var/hostvn/users/.*.conf; do
@@ -456,50 +740,223 @@ if [[ -z "${SCAN_PATH}" || ${DB_ONLY} -eq 1 ]]; then
                 continue
             fi
 
-            users_tbl=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='${db}' AND TABLE_NAME LIKE '%\\_users' LIMIT 1;" 2>/dev/null || true)
+            q_out=""
+            q_rc=0
+            q_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='${db}' AND TABLE_NAME LIKE '%\\_users' LIMIT 1;" 2>&1) || q_rc=$?
+            if [[ ${q_rc} -ne 0 ]]; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- [${d}] Loi truy van information_schema (${db}): ${q_out}")
+                continue
+            fi
+            users_tbl=$(printf '%s\n' "${q_out}" | head -n 1)
             if [[ -z "${users_tbl}" || ! "${users_tbl}" =~ ^[a-zA-Z0-9_]+$ ]]; then
                 continue
             fi
             prefix="${users_tbl%users}"
 
-            # 1. New Admin users in last 48h OR local.invalid email
-            while IFS=$'\t' read -r uid ulogin uemail ureg; do
-                [[ -z "${uid}" ]] && continue
-                DB_FINDINGS+=("- [${d}] Admin/Email nghi ngo: ID=${uid} user=${ulogin} email=${uemail} reg=${ureg}")
-            done < <("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-                "SELECT u.ID, u.user_login, u.user_email, u.user_registered FROM \`${db}\`.\`${prefix}users\` u LEFT JOIN \`${db}\`.\`${prefix}usermeta\` um ON u.ID = um.user_id AND um.meta_key = '${prefix}capabilities' WHERE (u.user_registered >= NOW() - INTERVAL 48 HOUR AND um.meta_value LIKE '%administrator%') OR u.user_email LIKE '%local.invalid%';" 2>/dev/null || true)
+            # 1a. Admin baseline diff (when baseline is valid)
+            if [[ ${baseline_valid} -eq 1 ]]; then
+                adm_out=""
+                adm_rc=0
+                adm_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+                    "SELECT u.ID, u.user_login, u.user_email, u.user_registered, SHA2(u.user_pass, 256) FROM \`${db}\`.\`${prefix}users\` u INNER JOIN \`${db}\`.\`${prefix}usermeta\` um ON u.ID = um.user_id AND um.meta_key = '${prefix}capabilities' WHERE um.meta_value LIKE '%administrator%' ORDER BY u.ID ASC;" 2>&1) || adm_rc=$?
+                if [[ ${adm_rc} -ne 0 ]]; then
+                    SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                    ERR_LINES+=("- [${d}] Loi truy van danh sach admin (${db}): ${adm_out}")
+                else
+                    diff_out=""
+                    diff_rc=0
+                    diff_out=$(BASELINE_PATH="${BASELINE_FILE}" SITE_DOMAIN="${d}" ADM_ROWS="${adm_out}" python3 - <<'PY'
+import json, os, sys
+
+with open(os.environ["BASELINE_PATH"], "r", encoding="utf-8") as fh:
+    base = json.load(fh)
+
+dom = os.environ["SITE_DOMAIN"]
+sites = base.get("sites")
+if not isinstance(sites, dict):
+    sys.exit(2)
+site_entry = sites.get(dom)
+if site_entry is None:
+    admins_list = []
+elif isinstance(site_entry, dict) and isinstance(site_entry.get("admins"), list):
+    admins_list = site_entry["admins"]
+else:
+    sys.exit(2)
+
+base_by_id = {}
+for a in admins_list:
+    if not isinstance(a, dict) or "id" not in a:
+        sys.exit(2)
+    base_by_id[int(a["id"])] = a
+
+for line in os.environ.get("ADM_ROWS", "").splitlines():
+    line = line.rstrip("\r\n")
+    if not line:
+        continue
+    parts = line.split("\t")
+    if len(parts) < 5:
+        sys.exit(3)
+    uid = int(parts[0])
+    ulogin, uemail, ureg, upass_sha = parts[1], parts[2], parts[3], parts[4]
+    if uid not in base_by_id:
+        print(f"- [{dom}] Admin moi ngoai baseline: ID={uid} user={ulogin} email={uemail} reg={ureg}")
+    else:
+        b = base_by_id[uid]
+        diffs = []
+        if str(b.get("user_login", "")) != ulogin:
+            diffs.append("user_login")
+        if str(b.get("user_email", "")) != uemail:
+            diffs.append("user_email")
+        if str(b.get("pass_sha256", "")) != upass_sha:
+            diffs.append("password")
+        if diffs:
+            print(f"- [{dom}] Admin thay doi thong tin/mat khau so voi baseline: ID={uid} user={ulogin} email={uemail} ({','.join(diffs)})")
+PY
+) || diff_rc=$?
+                    if [[ ${diff_rc} -ne 0 ]]; then
+                        SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                        ERR_LINES+=("- [${d}] Loi doi chieu baseline admin (exit ${diff_rc}).")
+                    else
+                        while IFS= read -r bfind; do
+                            [[ -n "${bfind}" ]] && DB_FINDINGS+=("${bfind}")
+                        done <<< "${diff_out}"
+                    fi
+                fi
+            fi
+
+            # 1b. Suspicious local.invalid email check
+            loc_out=""
+            loc_rc=0
+            loc_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+                "SELECT ID, user_login, user_email, user_registered FROM \`${db}\`.\`${prefix}users\` WHERE user_email LIKE '%local.invalid%';" 2>&1) || loc_rc=$?
+            if [[ ${loc_rc} -ne 0 ]]; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- [${d}] Loi truy van user_email local.invalid (${db}): ${loc_out}")
+            else
+                while IFS=$'\t' read -r uid ulogin uemail ureg; do
+                    [[ -z "${uid}" ]] && continue
+                    DB_FINDINGS+=("- [${d}] Email nghi ngo (local.invalid): ID=${uid} user=${ulogin} email=${uemail} reg=${ureg}")
+                done <<< "${loc_out}"
+            fi
 
             # 2. custom_css posts containing tr#user
-            while IFS=$'\t' read -r pid ptitle pmod; do
-                [[ -z "${pid}" ]] && continue
-                DB_FINDINGS+=("- [${d}] CSS an admin (tr#user): post_id=${pid} title=${ptitle} mod=${pmod}")
-            done < <("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-                "SELECT ID, post_title, post_modified FROM \`${db}\`.\`${prefix}posts\` WHERE post_type = 'custom_css' AND post_content LIKE '%tr#user%';" 2>/dev/null || true)
+            css_out=""
+            css_rc=0
+            css_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+                "SELECT ID, post_title, post_modified FROM \`${db}\`.\`${prefix}posts\` WHERE post_type = 'custom_css' AND post_content LIKE '%tr#user%';" 2>&1) || css_rc=$?
+            if [[ ${css_rc} -ne 0 ]]; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- [${d}] Loi truy van custom_css (${db}): ${css_out}")
+            else
+                while IFS=$'\t' read -r pid ptitle pmod; do
+                    [[ -z "${pid}" ]] && continue
+                    DB_FINDINGS+=("- [${d}] CSS an admin (tr#user): post_id=${pid} title=${ptitle} mod=${pmod}")
+                done <<< "${css_out}"
+            fi
 
             # 3. Published posts in last 48h matching casino/betting spam regex
-            while IFS=$'\t' read -r pid ptitle pdate; do
-                [[ -z "${pid}" ]] && continue
-                DB_FINDINGS+=("- [${d}] Bai viet spam nghi ngo: post_id=${pid} date=${pdate} title=${ptitle}")
-            done < <("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
-                "SELECT ID, post_title, post_date FROM \`${db}\`.\`${prefix}posts\` WHERE post_status = 'publish' AND post_date >= NOW() - INTERVAL 48 HOUR AND (post_title REGEXP '1xbet|melbet|mostbet|nika casino|playjonny|spinrise|spinsy|spingreen|nbajee' OR post_content REGEXP '1xbet|melbet|mostbet|nika casino|playjonny|spinrise|spinsy|spingreen|nbajee');" 2>/dev/null || true)
+            spam_out=""
+            spam_rc=0
+            spam_out=$("${DB_CLIENT}" "${DB_AUTH[@]}" -N -e \
+                "SELECT ID, post_title, post_date FROM \`${db}\`.\`${prefix}posts\` WHERE post_status = 'publish' AND post_date >= NOW() - INTERVAL 48 HOUR AND (post_title REGEXP '1xbet|melbet|mostbet|nika casino|playjonny|spinrise|spinsy|spingreen|nbajee' OR post_content REGEXP '1xbet|melbet|mostbet|nika casino|playjonny|spinrise|spinsy|spingreen|nbajee');" 2>&1) || spam_rc=$?
+            if [[ ${spam_rc} -ne 0 ]]; then
+                SCAN_ERRORS=$((SCAN_ERRORS + 1))
+                ERR_LINES+=("- [${d}] Loi truy van bai viet spam (${db}): ${spam_out}")
+            else
+                while IFS=$'\t' read -r pid ptitle pdate; do
+                    [[ -z "${pid}" ]] && continue
+                    DB_FINDINGS+=("- [${d}] Bai viet spam nghi ngo: post_id=${pid} date=${pdate} title=${ptitle}")
+                done <<< "${spam_out}"
+            fi
         done
     else
         SCAN_ERRORS=$((SCAN_ERRORS + 1))
         ERR_LINES+=("- Khong the ket noi MariaDB/MySQL de kiem tra WordPress DB.")
     fi
 
-    for up_dir in /home/*/*/public_html/wp-content/uploads; do
-        [[ -d "${up_dir}" ]] || continue
+    # 4. Recent uploads/ & mu-plugins/ file scan (-ctime -7 + content verification)
+    up_out=""
+    up_rc=0
+    up_out=$(
+        {
+            for up_dir in /home/*/*/public_html/wp-content/uploads; do
+                [[ -d "${up_dir}" ]] || continue
+                find "${up_dir}" -type f -size +0c -ctime -7 \
+                    \( -iname '*.php' -o -iname '*.php[0-9]' -o -iname '*.phtml' -o -iname '*.pht' -o -iname '*.phar' -o -name '.htaccess' -o -name '.user.ini' \) \
+                    -print0 2>/dev/null
+            done
+            for mu_dir in /home/*/*/public_html/wp-content/mu-plugins; do
+                [[ -d "${mu_dir}" ]] || continue
+                find "${mu_dir}" -type f -size +0c -ctime -7 \
+                    \( -iname '*.php' -o -iname '*.php[0-9]' -o -iname '*.phtml' -o -iname '*.pht' -o -iname '*.phar' \) \
+                    -print0 2>/dev/null
+            done
+        } | python3 -c '
+import os, re, sys
+
+BENIGN_INDEX = {
+    "<?php // Silence is golden.",
+    "<?php // Silence is golden. ?>",
+    "<?php /* Silence is golden. */",
+    "<?php /* Silence is golden. */ ?>",
+    "<?php",
+    "<?php ?>",
+}
+
+FORBIDDEN_SUPERGLOBALS = (
+    "$_GET", "$_POST", "$_REQUEST", "$_COOKIE", "$_SERVER", "$_FILES", "$GLOBALS",
+)
+
+FORBIDDEN_FUNCS = (
+    "eval(", "assert(", "system(", "exec(", "shell_exec(", "passthru(",
+    "popen(", "proc_open(", "base64_decode(", "gzinflate(", "str_rot13(",
+    "create_function(", "call_user_func",
+)
+
+raw = sys.stdin.buffer.read()
+for entry in raw.split(b"\0"):
+    if not entry:
+        continue
+    path = entry.decode("utf-8", errors="surrogateescape")
+    norm = path.replace("\\", "/")
+    base = os.path.basename(norm)
+    in_uploads = "/wp-content/uploads/" in norm
+
+    if in_uploads and base == "index.php":
+        try:
+            if os.path.getsize(path) <= 128:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    text = fh.read()
+                if re.sub(r"\s+", " ", text).strip() in BENIGN_INDEX:
+                    continue
+        except OSError:
+            pass
+
+    if in_uploads and "/cache/wpml/twig/" in norm and base.lower().endswith(".php"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                text = fh.read()
+            has_twig = ("use Twig\\" in text) or ("class __TwigTemplate_" in text)
+            low = text.lower()
+            has_bad = any(sg in text for sg in FORBIDDEN_SUPERGLOBALS) or any(fn in low for fn in FORBIDDEN_FUNCS)
+            if has_twig and not has_bad:
+                continue
+        except OSError:
+            pass
+
+    print(path)
+'
+    ) || up_rc=$?
+    if [[ ${up_rc} -ne 0 ]]; then
+        SCAN_ERRORS=$((SCAN_ERRORS + 1))
+        ERR_LINES+=("- Loi quet file uploads/mu-plugins (exit ${up_rc}).")
+    else
         while IFS= read -r fpath; do
             [[ -n "${fpath}" ]] && UPLOAD_PHP_FINDINGS+=("- ${fpath}")
-        done < <(find "${up_dir}" -type f \
-            \( -name '*.php*' -o -name '*.phtml' -o -name '*.phar' \) \
-            -size +0c -mtime -7 \
-            ! -path '*/cache/wpml/*' \
-            ! -name 'index.php' \
-            ! -name 'functions.php' 2>/dev/null)
-    done
+        done <<< "${up_out}"
+    fi
 
     db_cnt=${#DB_FINDINGS[@]}
     up_cnt=${#UPLOAD_PHP_FINDINGS[@]}
@@ -509,14 +966,14 @@ if [[ -z "${SCAN_PATH}" || ${DB_ONLY} -eq 1 ]]; then
     if [[ ${db_cnt} -gt 0 ]]; then
         DB_SECTION="${DB_SECTION}"$'\n'"$(printf '%s\n' "${DB_FINDINGS[@]}")"
     fi
-    DB_SECTION="${DB_SECTION}"$'\n'"[Uploads PHP (<7 ngay)] Phat hien: ${up_cnt}"
+    DB_SECTION="${DB_SECTION}"$'\n'"[Uploads/MU-Plugins (<7 ngay ctime)] Phat hien: ${up_cnt}"
     if [[ ${up_cnt} -gt 0 ]]; then
         DB_SECTION="${DB_SECTION}"$'\n'"$(printf '%s\n' "${UPLOAD_PHP_FINDINGS[@]}")"
     fi
 fi
 
 # --------------------------------------------------------------------------- #
-# Part 3: Logging & Notification
+# Part 3: Logging, Notification & Heartbeat
 # --------------------------------------------------------------------------- #
 NOW_STR=$(date '+%Y-%m-%d %H:%M:%S')
 REPORT="[HostVN] Bao cao quet Malware - ${HOST_NAME} (${SERVER_IP})
@@ -543,16 +1000,36 @@ if [[ ${MANUAL} -eq 1 ]]; then
         if _send_telegram "${REPORT}"; then
             echo "Da gui bao cao qua Telegram."
         else
+            TG_SEND_FAILED=1
             echo "Canh bao: Gui bao cao Telegram that bai." >&2
         fi
     else
-        printf '\033[1;33m%s\033[0m\n' "Luu y: Chua cau hinh Telegram (/var/hostvn/.imav_telegram.conf hoac /var/hostvn/.telegram_bot.conf)."
+        TG_SEND_FAILED=1
+        printf '\033[1;33m%s\033[0m\n' "Luu y: Chua cau hinh Telegram (${IMAV_TG_CONF} hoac ${MAIN_TG_CONF})."
     fi
 else
     if [[ ${TOTAL_FINDINGS} -gt 0 || ${SCAN_ERRORS} -gt 0 ]]; then
         if _load_telegram_creds; then
-            _send_telegram "${REPORT}" || true
+            if ! _send_telegram "${REPORT}"; then
+                TG_SEND_FAILED=1
+            fi
+        else
+            TG_SEND_FAILED=1
         fi
+    fi
+fi
+
+# Heartbeat ping: ONLY on full scan with zero scan errors and no failed Telegram delivery
+if [[ -n "${HEARTBEAT_URL}" \
+    && ${DB_ONLY} -eq 0 \
+    && ${NO_SCAN} -eq 0 \
+    && -z "${SCAN_PATH}" \
+    && ${TEST_TELEGRAM} -eq 0 \
+    && ${INIT_BASELINE} -eq 0 \
+    && ${SCAN_ERRORS} -eq 0 \
+    && ${TG_SEND_FAILED} -eq 0 ]]; then
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 15 "${HEARTBEAT_URL}" >/dev/null 2>&1 || true
     fi
 fi
 

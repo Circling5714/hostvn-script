@@ -375,14 +375,32 @@ _manage_imav_cron() {
     esac
 }
 
+_av_write_tg_conf() {
+    local tok="$1" cids="$2" hb_url="$3"
+    (
+        umask 077
+        {
+            [[ -n "${tok}" ]] && printf 'BOT_TOKEN="%s"\n' "${tok}"
+            [[ -n "${cids}" ]] && printf 'ALLOWED_CHAT_IDS="%s"\n' "${cids}"
+            [[ -n "${hb_url}" ]] && printf 'HEARTBEAT_URL="%s"\n' "${hb_url}"
+        } > "${IMAV_TG_CONF}"
+    )
+    chmod 600 "${IMAV_TG_CONF}"
+}
+
 _config_imav_telegram() {
-    printf "%s\n" "=== Cau hinh Telegram canh bao ImunifyAV ==="
-    local t1 c1 t2 c2
+    printf "%s\n" "=== Cau hinh Telegram & Heartbeat canh bao ImunifyAV ==="
+    local t1="" c1="" hb1="" t2="" c2=""
     if [[ -r "${IMAV_TG_CONF}" ]]; then
         t1=$(_av_read_conf_val "${IMAV_TG_CONF}" "BOT_TOKEN" || true)
         c1=$(_av_read_conf_val "${IMAV_TG_CONF}" "ALLOWED_CHAT_IDS" || true)
         [[ -z "${c1}" ]] && c1=$(_av_read_conf_val "${IMAV_TG_CONF}" "CHAT_IDS" || true)
-        printf "%s\n" "${GREEN}Cau hinh rieng (${IMAV_TG_CONF}): Token=$(_av_mask_token "${t1}") | Chat IDs=${c1}${NC}"
+        hb1=$(_av_read_conf_val "${IMAV_TG_CONF}" "HEARTBEAT_URL" || true)
+        if [[ -n "${t1}" || -n "${c1}" ]]; then
+            printf "%s\n" "${GREEN}Cau hinh rieng (${IMAV_TG_CONF}): Token=$(_av_mask_token "${t1}") | Chat IDs=${c1}${NC}"
+        else
+            printf "%s\n" "Cau hinh Telegram rieng (${IMAV_TG_CONF}): Chua thiet lap"
+        fi
     else
         printf "%s\n" "Cau hinh rieng (${IMAV_TG_CONF}): Chua thiet lap"
     fi
@@ -394,14 +412,21 @@ _config_imav_telegram() {
     else
         printf "%s\n" "Cau hinh dung chung (${MAIN_TG_CONF}): Chua thiet lap"
     fi
+
+    if [[ -n "${hb1}" ]]; then
+        printf "%s\n" "${GREEN}Heartbeat URL: DA BAT (${hb1})${NC}"
+    else
+        printf "%s\n" "Heartbeat URL: Chua thiet lap"
+    fi
     echo
     printf "%s\n" "1. Gui tin nhan test Telegram ngay"
     printf "%s\n" "2. Nhap Bot Token & Chat ID rieng (${IMAV_TG_CONF})"
-    printf "%s\n" "3. Xoa cau hinh rieng (dung lai .telegram_bot.conf)"
+    printf "%s\n" "3. Xoa cau hinh Telegram rieng (dung lai .telegram_bot.conf)"
+    printf "%s\n" "4. Cau hinh / Xoa Heartbeat URL (Healthchecks.io / Uptime Kuma)"
     printf "%s\n" "0. Quay lai"
 
     local tg_opt=""
-    read -r -p "Nhap lua chon [0-3]: " tg_opt || return 0
+    read -r -p "Nhap lua chon [0-4]: " tg_opt || return 0
     case "${tg_opt}" in
         1)
             bash "${IMAV_ALERT_SCRIPT}" --test-telegram
@@ -424,16 +449,36 @@ _config_imav_telegram() {
                 printf "%s\n" "${RED}Chat ID khong hop le.${NC}"
                 return 1
             fi
-            (
-                umask 077
-                printf 'BOT_TOKEN="%s"\nALLOWED_CHAT_IDS="%s"\n' "${new_tok}" "${new_cids}" > "${IMAV_TG_CONF}"
-            )
-            chmod 600 "${IMAV_TG_CONF}"
+            _av_write_tg_conf "${new_tok}" "${new_cids}" "${hb1}"
             printf "%s\n" "${GREEN}Da luu cau hinh Telegram rieng tai ${IMAV_TG_CONF} (chmod 600).${NC}"
             ;;
         3)
-            rm -f "${IMAV_TG_CONF}"
-            printf "%s\n" "${GREEN}Da xoa cau hinh rieng. He thong se dung lai ${MAIN_TG_CONF} (neu co).${NC}"
+            if [[ -n "${hb1}" ]]; then
+                _av_write_tg_conf "" "" "${hb1}"
+                printf "%s\n" "${GREEN}Da xoa Bot Token/Chat ID rieng (van giu Heartbeat URL).${NC}"
+            else
+                rm -f "${IMAV_TG_CONF}"
+                printf "%s\n" "${GREEN}Da xoa cau hinh rieng. He thong se dung lai ${MAIN_TG_CONF} (neu co).${NC}"
+            fi
+            ;;
+        4)
+            local new_hb=""
+            read -r -p "Nhap Heartbeat URL (https://..., de trong = xoa): " new_hb || return 0
+            if [[ -z "${new_hb}" ]]; then
+                if [[ -n "${t1}" || -n "${c1}" ]]; then
+                    _av_write_tg_conf "${t1}" "${c1}" ""
+                else
+                    rm -f "${IMAV_TG_CONF}"
+                fi
+                printf "%s\n" "${GREEN}Da xoa Heartbeat URL.${NC}"
+            else
+                if [[ ! "${new_hb}" =~ ^https?://[^[:space:]]+$ ]]; then
+                    printf "%s\n" "${RED}Heartbeat URL khong hop le (phai bat dau bang http:// hoac https://, khong chua khoang trang).${NC}"
+                    return 1
+                fi
+                _av_write_tg_conf "${t1}" "${c1}" "${new_hb}"
+                printf "%s\n" "${GREEN}Da luu Heartbeat URL tai ${IMAV_TG_CONF} (chmod 600).${NC}"
+            fi
             ;;
         0|"")
             return 0
@@ -442,6 +487,22 @@ _config_imav_telegram() {
             printf "%s\n" "${RED}${WRONG_OPTION:-Lua chon khong hop le.}${NC}"
             ;;
     esac
+}
+
+_init_admin_baseline() {
+    if [[ ! -f "${IMAV_ALERT_SCRIPT}" ]]; then
+        printf "%s\n" "${RED}Khong tim thay script ${IMAV_ALERT_SCRIPT}.${NC}"
+        return 1
+    fi
+    printf "%s\n" "${YELLOW}CANH BAO: Thao tac nay se ghi nhan tat ca user Administrator hien tai trong DB WordPress lam baseline hop le.${NC}"
+    printf "%s\n" "${YELLOW}Hay kiem tra ky danh sach admin duoc in ra sau khi chay — neu co admin la, xoa ngay va chay lai.${NC}"
+    local cfm=""
+    read -r -p "Ban co muon khoi tao / cap nhat Baseline Admin WP khong? (y/n): " cfm || return 0
+    if [[ ! "${cfm}" =~ ^([yY])$ ]]; then
+        printf "%s\n" "Da huy thao tac."
+        return 0
+    fi
+    bash "${IMAV_ALERT_SCRIPT}" --init-baseline
 }
 
 _install_clamav() {
@@ -534,10 +595,11 @@ while true; do
     printf "${GREEN}%s${NC}\n" "5. Cau hinh / Test Telegram canh bao"
     printf "${GREEN}%s${NC}\n" "6. Install ClamAV (CLI on-demand)"
     printf "${GREEN}%s${NC}\n" "7. Uninstall AV"
+    printf "${GREEN}%s${NC}\n" "8. Khoi tao / Cap nhat Baseline Admin WP"
     printf "${GREEN}%s${NC}\n" "0. Quay lai"
     printf "${GREEN}%s${NC}\n" "========================================="
 
-    read -r -p " ${SELECT_OPTION:-Nhap lua chon [0-7]:} " action || exit 0
+    read -r -p " ${SELECT_OPTION:-Nhap lua chon [0-8]:} " action || exit 0
     case "${action}" in
         1) _install_imav ;;
         2) _scan_malware ;;
@@ -546,6 +608,7 @@ while true; do
         5) _config_imav_telegram ;;
         6) _install_clamav ;;
         7) _uninstall_av ;;
+        8) _init_admin_baseline ;;
         0) break ;;
         "") continue ;;
         *) printf "%s\n" "${RED}${WRONG_OPTION:-Lua chon khong chinh xac.}${NC}" ;;
