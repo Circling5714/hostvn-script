@@ -18,7 +18,7 @@ source /var/hostvn/menu/helpers/function
 _confirm(){
     while true
     do
-        read -r -p "Ban muon cai dat Memcached ? (y/n) " prompt_memcached
+        read -r -p "Ban muon cai dat Memcached ? (y/n) " prompt_memcached || exit 0
         echo
         if [[ "${prompt_memcached}" =~ ^([yY])$ || "${prompt_memcached}" =~ ^([nN])$ ]]; then
             break
@@ -70,7 +70,10 @@ END
     systemctl restart memcached
     sudo systemctl enable memcached
 
-    _restart_service
+    if ! _restart_service; then
+        printf "%s\n" "${RED}Khoi dong lai Nginx/PHP-FPM that bai.${NC}"
+        return 1
+    fi
 
     if service_running "memcached"; then
         cron_exists=$(crontab -l | grep -w 'memcached')
@@ -102,40 +105,41 @@ else
     _confirm
 
     if [[ "${prompt_memcached}" =~ ^([yY])$ ]]; then
-        _install_memcached
-        bash /var/hostvn/menu/controller/cache/script/install_php_memcached.sh
-        clear
-        _install_php_memcached_admin
-        clear
+        if _install_memcached; then
+            bash /var/hostvn/menu/controller/cache/script/install_php_memcached.sh
+            clear
+            _install_php_memcached_admin
+            clear
 
-        notify_install_memcached=''
-        if service_running "memcached"; then
-            notify_install_memcached="Cai dat memcached thanh cong."
-        else
-             notify_install_memcached="Cai dat memcached that bai hoac memcached khong hoat dong."
-        fi
-
-        notify_install_php1_memcached=''
-        check_php1_memcached=$(php"${php1_version}" -m | grep memcached)
-        if [ -z "$check_php1_memcached" ]; then
-            notify_install_php1_memcached="Cai dat Memcached Extension cho PHP 1 khong thanh cong."
-        fi
-
-        notify_install_php2_memcached=''
-        if [ "${php2_release}" == "yes" ]; then
-            check_php2_memcached=$(php"${php2_version}" -m | grep memcached)
-            if [[ -z "$check_php2_memcached" ]]; then
-                notify_install_php2_memcached="Cai dat Memcached Extension cho PHP 2 khong thanh cong."
+            notify_install_memcached=''
+            if service_running "memcached"; then
+                notify_install_memcached="Cai dat memcached thanh cong."
+            else
+                 notify_install_memcached="Cai dat memcached that bai hoac memcached khong hoat dong."
             fi
-        fi
 
-        printf "%s\n" "$notify_install_memcached"
+            notify_install_php1_memcached=''
+            check_php1_memcached=$(php"${php1_version}" -m | grep memcached)
+            if [ -z "$check_php1_memcached" ]; then
+                notify_install_php1_memcached="Cai dat Memcached Extension cho PHP 1 khong thanh cong."
+            fi
 
-        if [ -n "${notify_install_php1_memcached}" ]; then
-            printf "%s\n" "$notify_install_php1_memcached"
-        fi
-        if [ -n "${notify_install_php2_memcached}" ]; then
-            printf "%s\n" "$notify_install_php2_memcached"
+            notify_install_php2_memcached=''
+            if [ "${php2_release}" == "yes" ]; then
+                check_php2_memcached=$(php"${php2_version}" -m | grep memcached)
+                if [[ -z "$check_php2_memcached" ]]; then
+                    notify_install_php2_memcached="Cai dat Memcached Extension cho PHP 2 khong thanh cong."
+                fi
+            fi
+
+            printf "%s\n" "$notify_install_memcached"
+
+            if [ -n "${notify_install_php1_memcached}" ]; then
+                printf "%s\n" "$notify_install_php1_memcached"
+            fi
+            if [ -n "${notify_install_php2_memcached}" ]; then
+                printf "%s\n" "$notify_install_php2_memcached"
+            fi
         fi
     else
         printf "${RED}%s${NC}\n" "Ban da huy bo cai dat memcached."

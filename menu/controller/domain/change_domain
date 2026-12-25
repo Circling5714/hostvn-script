@@ -25,7 +25,7 @@ _input(){
     false
     while [ $? -eq 1 ]
     do
-        read -r -p "Nhap domain moi (Khong co www) [0 = Thoat]: " newDomain
+        read -r -p "Nhap domain moi (Khong co www) [0 = Thoat]: " newDomain || exit 0
         if [ "${newDomain}" == "0" ]; then
             break
         else
@@ -52,8 +52,8 @@ _change_path(){
 }
 
 _change_vhost(){
-    mv "${NGINX_CONF_DIR}"/conf.d/"${domain}".conf "${NGINX_CONF_DIR}"/conf.d/"${newDomain}".conf
-    sed -i "s|${domain}|${newDomain}|g" "${NGINX_CONF_DIR}"/conf.d/"${newDomain}".conf
+    mv "${NGINX_CONF_DIR}"/conf.d/"${domain}".conf "${NGINX_CONF_DIR}"/conf.d/"${newDomain}".conf || return 1
+    sed -i "s|${domain}|${newDomain}|g" "${NGINX_CONF_DIR}"/conf.d/"${newDomain}".conf || return 1
 }
 
 _change_php_config(){
@@ -63,7 +63,9 @@ _change_php_config(){
 }
 
 _change_php_include_path(){
-    mv /etc/nginx/php/"${domain}" /etc/nginx/php/"${newDomain}"
+    if [ -d "/etc/nginx/php/${domain}" ]; then
+        mv /etc/nginx/php/"${domain}" /etc/nginx/php/"${newDomain}" || return 1
+    fi
 }
 
 
@@ -79,15 +81,37 @@ _change_domain_in_db(){
 }
 
 _run(){
-    _change_path
-    _change_user_config
-    _change_vhost
-    _change_php_config
-    _change_php_include_path
-    _change_domain_in_db
+    nginx_bak_begin || return 1
+    if ! nginx_bak_track \
+        "${NGINX_CONF_DIR}/conf.d/${domain}.conf" \
+        "${NGINX_CONF_DIR}/conf.d/${newDomain}.conf" \
+        "/etc/nginx/php/${domain}" \
+        "/etc/nginx/php/${newDomain}"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+        return 1
+    fi
 
-    if nginx -t; then
-        _restart_service
+    if ! _change_vhost || ! _change_php_include_path; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Cap nhat cau hinh Nginx that bai.${NC}"
+        return 1
+    fi
+
+    if nginx_safe_reload reload; then
+        _change_path
+        _change_user_config
+        _change_php_config
+        _change_domain_in_db
+
+        local php_rc=0
+        if [ -n "${php1_version:-}" ]; then
+            systemctl restart "php${php1_version}-fpm" || php_rc=1
+        fi
+        if [ "${php2_release:-}" == "yes" ] && [ -n "${php2_version:-}" ]; then
+            systemctl restart "php${php2_version}-fpm" || php_rc=1
+        fi
+
         # Che do Cloudflare Tunnel: chuyen ban ghi DNS tu domain cu sang domain moi.
         # Them domain moi TRUOC roi moi xoa domain cu de khong co khoang trong.
         if grep -q "^network_mode=tunnel" "${FILE_INFO}" 2>/dev/null; then
@@ -95,13 +119,16 @@ _run(){
             bash /var/hostvn/menu/tunnel/cf_tunnel.sh del-dns "${domain}" >/dev/null 2>&1
             printf "%s\n" "${GREEN}Da cap nhat DNS Cloudflare Tunnel: ${domain} -> ${newDomain}.${NC}"
         fi
+        if [ "${php_rc}" -ne 0 ]; then
+            printf "%s\n" "${RED}Khoi dong lai PHP-FPM that bai.${NC}"
+            return 1
+        fi
         clear
         printf "%s\n" "${GREEN}Doi domain thanh cong.${NC}"
     else
-        clear
-        nginx -t
         printf "%s\n" "${RED}Loi cau hinh vHost Nginx. Vui long kiem tra lai.${NC}"
         printf "%s\n" "${RED}Ban co the su dung menu Rewrite Config (1 - 5) neu khong the tu sua loi.${NC}"
+        return 1
     fi
 }
 

@@ -114,7 +114,18 @@ ${php_unit}: $(systemctl is-active "${php_unit}")" ;;
         /uptime) tg_send "${chat}" "$(uptime)" ;;
         /restart_nginx)
             [[ "${BOT_MODE}" == "notify" ]] && { tg_send "${chat}" "Che do notify khong cho phep dieu khien."; return; }
-            systemctl restart nginx && tg_send "${chat}" "Da restart Nginx: $(systemctl is-active nginx)" ;;
+            local nginx_out
+            if ! nginx_out=$(nginx -t 2>&1); then
+                tg_send "${chat}" "LOI cau hinh Nginx (nginx -t), khong restart:
+${nginx_out}"
+                return
+            fi
+            if ! nginx_out=$(systemctl restart nginx 2>&1); then
+                tg_send "${chat}" "LOI restart Nginx ($(systemctl is-active nginx 2>/dev/null)):
+${nginx_out}"
+                return
+            fi
+            tg_send "${chat}" "Da restart Nginx: $(systemctl is-active nginx)" ;;
         /restart_php)
             [[ "${BOT_MODE}" == "notify" ]] && { tg_send "${chat}" "Che do notify khong cho phep dieu khien."; return; }
             local php_unit; php_unit=$(_php_fpm_unit)
@@ -175,6 +186,7 @@ _broadcast "HOSTVN Bot da khoi dong (che do: ${BOT_MODE}). Go /help."
 _monitor_loop &
 MON_PID=$!
 trap 'kill ${MON_PID} 2>/dev/null' EXIT
+trap 'exit 0' HUP TERM INT
 
 offset=$(cat "${OFFSET_FILE}" 2>/dev/null || echo 0)
 

@@ -17,7 +17,7 @@ _allow_url_fopen(){
     while true
     do
         printf "%s\n" "${RED}allow_url_fopen lien quan den bao mat. Can can than khi bat.${NC}"
-        read -r -p "Ban co muon bat allow_url_fopen khong ? (y/n) " prompt_allow_url_fopen
+        read -r -p "Ban co muon bat allow_url_fopen khong ? (y/n) " prompt_allow_url_fopen || exit 0
         echo
         if [[ "${prompt_allow_url_fopen}" =~ ^([yY])$ || "${prompt_allow_url_fopen}" =~ ^([nN])$ ]];
         then
@@ -59,7 +59,7 @@ END
 _disallow_url_fopen(){
     while true
     do
-        read -r -p "Ban co muon tat allow_url_fopen khong ? (y/n) " prompt_disallow_url_fopen
+        read -r -p "Ban co muon tat allow_url_fopen khong ? (y/n) " prompt_disallow_url_fopen || exit 0
         echo
         if [[ "${prompt_disallow_url_fopen}" =~ ^([yY])$ || "${prompt_disallow_url_fopen}" =~ ^([nN])$ ]];
         then

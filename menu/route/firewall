@@ -29,9 +29,10 @@ do
     printf "${GREEN}%s${NC}\n" "8. Thong ke Fail2ban"
     printf "${GREEN}%s${NC}\n" "9. Bat them jail (recidive/bot/limit-req)"
     printf "${GREEN}%s${NC}\n" "10. Dong bo Fail2ban len Cloudflare WAF"
+    printf "${GREEN}%s${NC}\n" "11. Quan ly Whitelist IP (Fail2ban / Nginx Proxy / UFW)"
     #printf "${GREEN}%s${NC}\n" "8. Block country"
     printf "%s ============================%s\n" "${GREEN}" "${NC}"
-    read -r -p " ${SELECT_OPTION} " CHOICE
+    read -r -p " ${SELECT_OPTION} " CHOICE || exit 0
     if [ -z "${CHOICE}" ]
     then
         CHOICE=1
@@ -39,7 +40,7 @@ do
     fi
     case ${CHOICE} in
         1) clear;
-            read -r -p "${lang_input_port}: " port
+            read -r -p "${lang_input_port}: " port || exit 0
             if [[ ${port} =~ ^-?[0-9]+$ ]]; then
                 ufw allow "${port}"/tcp
                 systemctl restart ufw
@@ -61,9 +62,16 @@ do
             menu_firewall
             ;;
         3)
-            read -r -p "${lang_enter_ip}: " ip
-            fail2ban-client set sshd banip "${ip}"
-            fail2ban-client set nginx-http-auth banip "${ip}"
+            read -r -p "${lang_enter_ip}: " ip || exit 0
+            if [[ -z "${ip}" || "${ip}" == "127.0.0.1" || "${ip}" == "::1" ]]; then
+                clear
+                printf "${RED}%s${NC}\n" "IP khong hop le hoac khong duoc phep block localhost."
+                echo ""
+                menu_firewall
+                break
+            fi
+            fail2ban-client set sshd banip "${ip}" >/dev/null 2>&1
+            fail2ban-client set nginx-http-auth banip "${ip}" >/dev/null 2>&1
             ufw deny from "${ip}" to any
             clear
             printf "%s\n" "${GREEN}${lang_block_ip_success}.${NC}"
@@ -71,10 +79,12 @@ do
             menu_firewall
             ;;
         4)
-            read -r -p "${lang_enter_ip}: " ip
-            fail2ban-client set sshd unbanip "${ip}"
-            fail2ban-client set nginx-http-auth unbanip "${ip}"
-            ufw delete deny from "${ip}"
+            read -r -p "${lang_enter_ip}: " ip || exit 0
+            if [ -n "${ip}" ]; then
+                # Go ban tren TAT CA cac jail (sshd, nginx-http-auth, nginx-botsearch, nginx-limit-req, recidive...)
+                fail2ban-client unban "${ip}" >/dev/null 2>&1 || true
+                ufw delete deny from "${ip}" >/dev/null 2>&1 || true
+            fi
             clear
             printf "%s\n" "${GREEN}${lang_unblock_ip_success}.${NC}"
             echo ""
@@ -125,6 +135,7 @@ EOF
         8) clear; firewall_f2b_stats ;;
         9) clear; firewall_extra_jails ;;
         10) clear; firewall_cf_waf ;;
+        11) clear; firewall_whitelist ;;
         0) clear; menu_primary ;;
         *) clear; printf "%s\n"  "${RED}${WRONG_OPTION}${NC}";;
     esac

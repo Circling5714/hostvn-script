@@ -38,14 +38,27 @@ _select_action() {
 }
 
 _enable_vts() {
+    nginx_bak_begin || return 1
+    if ! nginx_bak_track "${NGINX_CONF}" "${WEB_APPS_CONF}"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+        return 1
+    fi
+
     # 1. Them zone vao http block cua nginx.conf (chi 1 lan)
     if ! grep -q "vhost_traffic_status_zone" "${NGINX_CONF}"; then
-        sed -i "/map .*https_suffix/a\\    vhost_traffic_status_zone;" "${NGINX_CONF}"
+        if ! sed -i "/map .*https_suffix/a\\    vhost_traffic_status_zone;" "${NGINX_CONF}"; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}Cap nhat ${NGINX_CONF} that bai.${NC}"
+            return 1
+        fi
     fi
 
     # 2. Them location /vts_status vao admin server block (truoc /nginx_status)
     if ! grep -q "location /vts_status" "${WEB_APPS_CONF}"; then
-        cat > /tmp/_vts_loc <<'VTSLOC'
+        local tmp_vts
+        tmp_vts=$(mktemp) || { nginx_bak_rollback; return 1; }
+        cat > "${tmp_vts}" <<'VTSLOC'
     location /vts_status {
         vhost_traffic_status_display;
         vhost_traffic_status_display_format html;
@@ -53,35 +66,48 @@ _enable_vts() {
     }
 
 VTSLOC
-        awk '/location \/nginx_status \{/ && !done {while((getline l < "/tmp/_vts_loc")>0) print l; done=1} {print}' \
-            "${WEB_APPS_CONF}" > "${WEB_APPS_CONF}.new" && mv "${WEB_APPS_CONF}.new" "${WEB_APPS_CONF}"
-        rm -f /tmp/_vts_loc
+        if ! awk -v f="${tmp_vts}" '/location \/nginx_status \{/ && !done {while((getline l < f)>0) print l; close(f); done=1} {print}' \
+            "${WEB_APPS_CONF}" > "${WEB_APPS_CONF}.new" || ! mv "${WEB_APPS_CONF}.new" "${WEB_APPS_CONF}"; then
+            rm -f "${tmp_vts}" "${WEB_APPS_CONF}.new"
+            nginx_bak_rollback
+            printf "%s\n" "${RED}Cap nhat ${WEB_APPS_CONF} that bai.${NC}"
+            return 1
+        fi
+        rm -f "${tmp_vts}"
     fi
 
-    if nginx -t 2>/dev/null; then
-        _restart_service
+    if nginx_safe_reload stack; then
         clear
         printf "%s\n" "${GREEN}Da bat Nginx Status Dashboard (VTS).${NC}"
         printf "%s\n" "${GREEN}Truy cap: http://${SERVER_IP}:${ADMIN_PORT}/vts_status${NC}"
         printf "%s\n" "${GREEN}Dang nhap bang user 'admin' va mat khau Admin Tool.${NC}"
     else
-        nginx -t
         printf "%s\n" "${RED}Cau hinh Nginx bi loi. Vui long kiem tra lai.${NC}"
+        return 1
     fi
 }
 
 _disable_vts() {
-    sed -i "/vhost_traffic_status_zone;/d" "${NGINX_CONF}"
-    # Xoa nguyen block location /vts_status { ... }
-    sed -i "/location \/vts_status {/,/}/d" "${WEB_APPS_CONF}"
+    nginx_bak_begin || return 1
+    if ! nginx_bak_track "${NGINX_CONF}" "${WEB_APPS_CONF}"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Khong the sao luu cau hinh Nginx.${NC}"
+        return 1
+    fi
 
-    if nginx -t 2>/dev/null; then
-        _restart_service
+    if ! sed -i "/vhost_traffic_status_zone;/d" "${NGINX_CONF}" || \
+       ! sed -i "/location \/vts_status {/,/}/d" "${WEB_APPS_CONF}"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}Cap nhat cau hinh Nginx that bai.${NC}"
+        return 1
+    fi
+
+    if nginx_safe_reload stack; then
         clear
         printf "%s\n" "${GREEN}Da tat Nginx Status Dashboard (VTS).${NC}"
     else
-        nginx -t
         printf "%s\n" "${RED}Cau hinh Nginx bi loi sau khi tat VTS.${NC}"
+        return 1
     fi
 }
 

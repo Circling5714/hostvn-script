@@ -28,7 +28,7 @@ _input(){
     while true
     do
         echo "Username khong chua ky tu dac biet va dai 5 - 8 ky tu."
-        read -r -p "Nhap ten database [0 = Thoat]: " db_name
+        read -r -p "Nhap ten database [0 = Thoat]: " db_name || exit 0
         echo
         if validate_user "${db_name}" || [ "${db_name}" == "0" ]; then
             break
@@ -40,7 +40,7 @@ _input(){
     if [ "${db_name}" != "0" ]; then
         while true
         do
-            read -r -p "Xac nhan xoa database? (y/n): " prompt_destroy
+            read -r -p "Xac nhan xoa database? (y/n): " prompt_destroy || exit 0
             echo
             if [[ "${prompt_destroy}" =~ ^([yY])$ || "${prompt_destroy}" =~ ^([nN])$ ]]; then
                 break

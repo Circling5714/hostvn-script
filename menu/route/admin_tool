@@ -27,7 +27,7 @@ do
     printf "%s6. ${change_the_ssh_port}%s\n" "${GREEN}" "${NC}"
     printf "%s7. Nginx Status Dashboard (VTS)%s\n" "${GREEN}" "${NC}"
     printf "%s=========================%s\n" "${GREEN}" "${NC}"
-    read -r -p " ${SELECT_OPTION} " CHOICE
+    read -r -p " ${SELECT_OPTION} " CHOICE || exit 0
     if [ -z "${CHOICE}" ]
     then
         CHOICE=1
@@ -45,6 +45,9 @@ do
             fi
             rm -rf /usr/share/nginx/auth/.htpasswd
             htpasswd -b -c /usr/share/nginx/auth/.htpasswd admin "${admin_new_pwd}"
+            chown -R nginx:nginx /usr/share/nginx/auth
+            chmod 750 /usr/share/nginx/auth
+            chmod 640 /usr/share/nginx/auth/.htpasswd
             sed -i '/admin_pwd=/d' "${FILE_INFO}"
             echo "admin_pwd=${admin_new_pwd}" >> "${FILE_INFO}"
             clear

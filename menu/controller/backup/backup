@@ -40,7 +40,7 @@ _select_backup_location() {
             ;;
         *) printf "${RED}%s${NC}\n" "${WRONG_OPTION}" ;;
         esac
-    done
+    done || exit 0
 }
 
 _selection_backup_type() {
@@ -67,98 +67,32 @@ _selection_backup_type() {
             ;;
         *) printf "${RED}%s${NC}\n" "${WRONG_OPTION}" ;;
         esac
-    done
-}
-
-_prompt_create_drive_connect(){
-    clear
-    printf "%s\n" "${RED}${lang_not_connect_gg_drive}${NC}"
-    prompt_connect_drive="n"
-    echo "${lang_ask_connect_gg_drive}"
-    PS3="${INPUT_SELECT} (1-2): "
-    options=("Yes" "No")
-    select opt_prompt in "${options[@]}"; do
-        case $opt_prompt in
-        "Yes")
-            prompt_connect_drive="y"
-            break
-            ;;
-        "No")
-            prompt_connect_drive="n"
-            break
-            ;;
-        *) printf "%s\n" "${RED}${WRONG_OPTION}${NC}" ;;
-        esac
-    done
-}
-
-_create_drive_connect() {
-    while true; do
-        echo "${RED}${lang_remote_name_notify}${NC}"
-        read -r -p "Input Remote Name [0 = Exit]: " remote_name
-        echo
-        if validate_user "${remote_name}" || [ "${remote_name}" == "0" ]; then
-            break
-        else
-            printf "%s\n" "${RED}Remote name ${lang_wrong_format}${NC}"
-        fi
-    done
-
-    if [ "${remote_name}" == "0" ]; then
-        clear
-        printf "%s\n" "${RED}${lang_cancel_action}${NC}"
-    else
-        rclone config create "${remote_name}" drive config_is_local false scope drive use_trash false
-        clear
-
-        _select_remote
-        if [[ -z "${remote}" ]]; then
-            clear
-            printf "%s\n" "${RED}${lang_cancel_action}${NC}"
-        else
-            _run
-        fi
-    fi
+    done || exit 0
 }
 
 _backup_source() {
+    local user bak_dir
     user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-    _cd_dir /home/"${user}"/"${domain}"
-    if [ -f "/home/backup/${CURRENT_DATE}/${domain}/${domain}.tar.gz" ]; then
-        rm -rf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${domain}".tar.gz
-    fi
-    if [[ -f "/home/${user}/${domain}/wp-config.php" && ! -f "/home/${user}/${domain}/public_html/wp-config.php" ]]; then
-        cp /home/"${user}"/"${domain}"/wp-config.php /home/"${user}"/"${domain}"/public_html/wp-config.php
-    fi
-
-    if [ -d "/home/${user}/${domain}/public_html/storage" ]; then
-        tar -cpzvf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${domain}".tar.gz \
-                    --exclude "public_html/storage/framework/cache" --exclude "public_html/storage/framework/view" public_html
-    else
-        tar -cpzvf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${domain}".tar.gz \
-                    --exclude "public_html/wp-content/cache" public_html
-    fi
-
-    if [[ -f "/home/${user}/${domain}/wp-config.php" && -f "/home/${user}/${domain}/public_html/wp-config.php" ]]; then
-        rm -rf /home/"${user}"/"${domain}"/public_html/wp-config.php
-    fi
+    bak_dir="/home/backup/${CURRENT_DATE}/${domain}"
+    mkdir -p /home/backup "${bak_dir}" || return 1
+    chmod 700 /home/backup "${bak_dir}" || return 1
+    _bk_backup_source "${user}" "${domain}" "${bak_dir}"
 }
 
 _backup_database() {
+    local db_name bak_dir
     db_name=$(grep -w "db_name" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-    _cd_dir /home/backup/"${CURRENT_DATE}"/"${domain}"
-    if [ -f "/home/backup/${CURRENT_DATE}/${domain}/${db_name}.sql.gz" ]; then
-        rm -rf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${db_name}".sql.gz
-    fi
-    mysqldump -uadmin -p"${mysql_pwd}" "${db_name}" | gzip > "${db_name}".sql.gz
+    bak_dir="/home/backup/${CURRENT_DATE}/${domain}"
+    mkdir -p /home/backup "${bak_dir}" || return 1
+    chmod 700 /home/backup "${bak_dir}" || return 1
+    _bk_backup_db "${db_name}" "${bak_dir}"
 }
 
 _backup_full() {
-    _backup_source
-    _backup_database
+    _backup_source && _backup_database
 }
 
-_run_backup(){
+_run_backup() {
     if [ "${type}" = "full" ]; then
         _backup_full
     elif [ "${type}" = "source" ]; then
@@ -169,52 +103,66 @@ _run_backup(){
 }
 
 _run() {
-    if [[ ! -d "/home/backup/${CURRENT_DATE}/${domain}" ]]; then
-        mkdir -p /home/backup/"${CURRENT_DATE}"/"${domain}"
+    local bdate="${CURRENT_DATE:-$(date +%Y-%m-%d)}"
+    if ! valid_backup_date "${bdate}"; then
+        printf "%s\n" "${RED}Ngay backup khong hop le: ${bdate}.${NC}"
+        return 1
+    fi
+    CURRENT_DATE="${bdate}"
+
+    local bak_dir="/home/backup/${CURRENT_DATE}/${domain}"
+    if ! mkdir -p /home/backup "${bak_dir}" || ! chmod 700 /home/backup "${bak_dir}"; then
+        printf "%s\n" "${RED}Khong the tao thu muc backup ${bak_dir}.${NC}"
+        return 1
     fi
 
     if [ "${location}" == "drive" ]; then
         remote=""
         _select_remote
-        if [[ -z "${remote}" || "${remote}" == 0 ]]; then
-            notify="${RED}${lang_not_select_remote}${NC}"
-        else
-            _run_backup
-            clear
-            printf "%s\n" "${GREEN}${PROCESSING}${NC}"
-
-            if ! backup_upload_dir "${remote}" "${CURRENT_DATE}" "${domain}" "/home/backup/${CURRENT_DATE}/${domain}"; then
-                clear
-                printf "%s\n" "${RED}Day len ${remote} that bai. Giu lai ban tren may de khong mat du lieu.${NC}"
-                notify="${RED}Backup len cloud that bai (ban tren may van con).${NC}"
-                return
-            fi
-            # Ghi so muc luc TRUOC khi xoa thu muc tam (can doc ten file trong do).
-            # Nho no ma restore van hien duoc danh sach voi remote khong liet ke duoc.
-            backup_index_add "${remote}" "${BACKUP_REMOTE_FOLDER:-${CURRENT_DATE}}" "${domain}" "/home/backup/${CURRENT_DATE}/${domain}"
-            rm -rf /home/backup/"${CURRENT_DATE}"/"${domain}"
-            notify="${GREEN}Backup success.${NC}"
+        if [[ -z "${remote}" || "${remote}" == "0" ]]; then
+            printf "%s\n" "${RED}${lang_not_select_remote}${NC}"
+            return 1
         fi
+        if ! _run_backup; then
+            printf "%s\n" "${RED}Backup du lieu that bai. Khong day len cloud.${NC}"
+            return 1
+        fi
+        printf "%s\n" "${GREEN}${PROCESSING}${NC}"
+
+        if ! backup_upload_dir "${remote}" "${CURRENT_DATE}" "${domain}" "${bak_dir}"; then
+            printf "%s\n" "${RED}Day len ${remote} that bai. Giu lai ban tren may de khong mat du lieu: ${bak_dir}${NC}"
+            return 1
+        fi
+        # Ghi so muc luc TRUOC khi xoa thu muc tam (can doc ten file trong do).
+        # Nho no ma restore van hien duoc danh sach voi remote khong liet ke duoc.
+        backup_index_add "${remote}" "${BACKUP_REMOTE_FOLDER:-${CURRENT_DATE}}" "${domain}" "${bak_dir}"
+        rm -rf "${bak_dir:?}"
+        printf "%s\n" "${GREEN}Backup success.${NC}"
     elif [ "${location}" == "onedrive" ]; then
-        _run_backup
-        clear
+        if ! _run_backup; then
+            printf "%s\n" "${RED}Backup du lieu that bai. Khong day len OneDrive.${NC}"
+            return 1
+        fi
         printf "%s\n" "${GREEN}${PROCESSING}${NC}"
         onedrive_folder_name=$(grep -w "onedrive_folder_name" "${FILE_INFO}" | cut -f2 -d'=')
-        rclone copy /home/backup/"${CURRENT_DATE}"/"${domain}" "onedrive:${onedrive_folder_name}/${IPADDRESS}/${CURRENT_DATE}/${domain}" --bwlimit 30M >> /var/log/rclone.log 2>&1
-        rm -rf /home/backup/"${CURRENT_DATE}"/"${domain}"
-        notify="${GREEN}Backup success.${NC}"
+        if rclone copy "${bak_dir}" "onedrive:${onedrive_folder_name}/${IPADDRESS}/${domain}/${CURRENT_DATE}" --bwlimit 30M >> /var/log/rclone.log 2>&1; then
+            rm -rf "${bak_dir:?}"
+            printf "%s\n" "${GREEN}Backup success.${NC}"
+        else
+            printf "%s\n" "${RED}Day len OneDrive that bai (ban tren may van con): ${bak_dir}${NC}"
+            return 1
+        fi
     else
-        _run_backup
-        notify="${GREEN}Backup success.${NC}"
-    fi
-
-    clear
-    printf "%s\n" "${notify}"
-    if [ "${location}" == "local" ]; then
-        printf "%s\n" "${GREEN}Backup dir:\n /home/backup/${CURRENT_DATE}/${domain}${NC}"
+        if ! _run_backup; then
+            printf "%s\n" "${RED}Backup du lieu that bai.${NC}"
+            return 1
+        fi
+        printf "%s\n" "${GREEN}Backup success.${NC}"
+        printf "%s\n" "${GREEN}Backup dir: ${bak_dir}${NC}"
     fi
 }
 
+ALERT=""
 location=""
 type=""
 remote_name=""
@@ -240,30 +188,16 @@ else
                 printf "${RED}%s${NC}\n" "${lang_cancel_action}"
             else
                 if [[ "${location}" == "drive" ]]; then
-                    # Truoc day kiem bang: grep -w "drive" rclone.conf
-                    # -> chi khop remote Google Drive (type = drive). May chi ket
-                    # noi S3 (type = s3 + alias) khong co chu "drive" nao trong
-                    # config nen bi coi la CHUA co ket noi: script quay ra hoi tao
-                    # Google Drive va khong bao gio chay toi buoc chon remote.
-                    # Nay hoi dung cau hoi: co ket noi cloud nao dung duoc khong.
                     check_drive_remote=$(list_cloud_remotes)
                     if [ -z "${check_drive_remote}" ]; then
-                        _prompt_create_drive_connect
-
-                        if [[ "${prompt_connect_drive}" =~ ^([yY])$ ]]; then
-                            _create_drive_connect
-                        else
-                            clear
-                            printf "${RED}%s${NC}\n" "${lang_cancel_action}"
-                        fi
+                        printf "%s\n" "${RED}Chua co ket noi cloud. Vui long ket noi o Menu Backup (4 Google Drive / 6 OneDrive / 7 S3) truoc.${NC}"
                     else
                         _run
                     fi
                 elif [ "${location}" == "onedrive" ]; then
-                    check_onedrive_remote=$(grep -w "onedrive" "/root/.config/rclone/rclone.conf" | cut -f2 -d'=')
-                    if [ -z "$check_onedrive_remote" ]; then
-                        clear
-                        printf "${RED}%s${NC}\n" "Vui long connect OneDrive truoc khi backup."
+                    check_onedrive_remote=$(grep -w "onedrive" "/root/.config/rclone/rclone.conf" 2>/dev/null | cut -f2 -d'=')
+                    if [ -z "${check_onedrive_remote}" ]; then
+                        printf "%s\n" "${RED}Chua co ket noi cloud. Vui long ket noi o Menu Backup (4 Google Drive / 6 OneDrive / 7 S3) truoc.${NC}"
                     else
                         _run
                     fi
@@ -277,5 +211,3 @@ else
         printf "%s\n" "${ALERT}"
     fi
 fi
-
-menu_backup

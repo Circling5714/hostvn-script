@@ -18,7 +18,7 @@ source /var/hostvn/menu/helpers/function
 _confirm(){
     while true
     do
-        read -r -p "Ban muon cai dat Redis ? (y/n) " prompt_redis
+        read -r -p "Ban muon cai dat Redis ? (y/n) " prompt_redis || exit 0
         echo
         if [[ "${prompt_redis}" =~ ^([yY])$ || "${prompt_redis}" =~ ^([nN])$ ]]; then
             break
@@ -47,7 +47,10 @@ _install_redis(){
     systemctl restart redis
     systemctl enable redis
 
-    _restart_service
+    if ! _restart_service; then
+        printf "%s\n" "${RED}Khoi dong lai Nginx/PHP-FPM that bai.${NC}"
+        return 1
+    fi
 
     if service_running "redis"; then
         cron_exists=$(crontab -l | grep -w 'redis')
@@ -79,40 +82,41 @@ else
     _confirm
 
     if [[ "${prompt_redis}" =~ ^([yY])$ ]]; then
-        _install_redis
-        bash /var/hostvn/menu/controller/cache/script/install_php_redis.sh
-        clear
-        _install_php_redis_admin
-        clear
+        if _install_redis; then
+            bash /var/hostvn/menu/controller/cache/script/install_php_redis.sh
+            clear
+            _install_php_redis_admin
+            clear
 
-        notify_install_redis=''
-        if service_running "redis"; then
-            notify_install_redis="Cai dat Redis thanh cong."
-        else
-            notify_install_redis="Cai dat Redis that bai hoac Redis khong hoat dong."
-        fi
-
-        notify_install_php1_redis=''
-        check_php1_redis=$(php"${php1_version}" -m | grep redis)
-        if [ -z "$check_php1_redis" ]; then
-            notify_install_php1_redis="Cai dat Redis Extension cho PHP 1 khong thanh cong."
-        fi
-
-        notify_install_php2_redis=''
-        if [ "${php2_release}" == "yes" ]; then
-            check_php2_redis=$(php"${php2_version}" -m | grep redis)
-            if [[ -z "$check_php2_redis" ]]; then
-                notify_install_php2_redis="Cai dat Redis Extension cho PHP 2 khong thanh cong."
+            notify_install_redis=''
+            if service_running "redis"; then
+                notify_install_redis="Cai dat Redis thanh cong."
+            else
+                notify_install_redis="Cai dat Redis that bai hoac Redis khong hoat dong."
             fi
-        fi
 
-        printf "%s\n" "$notify_install_redis"
+            notify_install_php1_redis=''
+            check_php1_redis=$(php"${php1_version}" -m | grep redis)
+            if [ -z "$check_php1_redis" ]; then
+                notify_install_php1_redis="Cai dat Redis Extension cho PHP 1 khong thanh cong."
+            fi
 
-        if [ -n "${notify_install_php1_redis}" ]; then
-            printf "%s\n" "$notify_install_php1_redis"
-        fi
-        if [ -n "${notify_install_php2_redis}" ]; then
-            printf "%s\n" "$notify_install_php2_redis"
+            notify_install_php2_redis=''
+            if [ "${php2_release}" == "yes" ]; then
+                check_php2_redis=$(php"${php2_version}" -m | grep redis)
+                if [[ -z "$check_php2_redis" ]]; then
+                    notify_install_php2_redis="Cai dat Redis Extension cho PHP 2 khong thanh cong."
+                fi
+            fi
+
+            printf "%s\n" "$notify_install_redis"
+
+            if [ -n "${notify_install_php1_redis}" ]; then
+                printf "%s\n" "$notify_install_php1_redis"
+            fi
+            if [ -n "${notify_install_php2_redis}" ]; then
+                printf "%s\n" "$notify_install_php2_redis"
+            fi
         fi
     else
         printf "${RED}%s${NC}\n" "Ban da huy bo cai dat Redis."

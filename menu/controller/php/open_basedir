@@ -23,7 +23,7 @@ _run() {
     if [ -n "${OPEN_BASEDIR_STATUS}" ]; then
         printf "${RED}%s${NC}\n" "Viec tat open_basedir se lam giam muc do bao mat cua VPS."
         while true; do
-            read -r -p "Ban muon tat Open Basedir ? (y/n) " prompt_disable_open_basedir
+            read -r -p "Ban muon tat Open Basedir ? (y/n) " prompt_disable_open_basedir || exit 0
             echo
             if [[ "${prompt_disable_open_basedir}" =~ ^([yY])$ || "${prompt_disable_open_basedir}" =~ ^([nN])$ ]]; then
                 break
@@ -44,7 +44,7 @@ _run() {
         fi
     else
         while true; do
-            read -r -p "Ban muon bat Open Basedir ? (y/n) " prompt_enable_open_basedir
+            read -r -p "Ban muon bat Open Basedir ? (y/n) " prompt_enable_open_basedir || exit 0
             echo
             if [[ "${prompt_enable_open_basedir}" =~ ^([yY])$ || "${prompt_enable_open_basedir}" =~ ^([nN])$ ]]; then
                 break

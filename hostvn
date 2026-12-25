@@ -23,13 +23,12 @@ DIR=$(pwd)
 RED='\033[0;31m'
 NC='\033[0m'
 
-SCRIPTS_VERSION="1.1.1"
 # Ca hai nguon deu qua HTTPS; cuoi cung moi lui ve IP cuc bo.
 IPADDRESS=$(curl -s4 --max-time 10 https://api.ipify.org || curl -s4 --max-time 10 https://ifconfig.co/ip || hostname -I | awk '{print $1}')
 DIR=$(pwd)
 BASH_DIR="/var/hostvn"
 GITHUB_RAW_LINK="https://raw.githubusercontent.com"
-SOURCE_LINK="${HOSTVN_SCRIPT_LINK:-https://circling5714.github.io/hostvn-script}"
+SOURCE_LINK="${HOSTVN_SCRIPT_LINK:-https://ngvannguyen.github.io/hostvn-script}"
 LOCAL_DIR="${HOSTVN_LOCAL_DIR}"
 FILE_INFO="${BASH_DIR}/.hostvn.conf"
 HOSTNAME=$(hostname)
@@ -51,6 +50,8 @@ get_version_value() {
     fi
 }
 
+SCRIPTS_VERSION=$(get_version_value "script_version")
+
 # Service Version
 PHPMYADMIN_VERSION=$(get_version_value "phpmyadmin_version")
 MARIADB_VERSION=$(get_version_value "mariadb_version")
@@ -69,7 +70,7 @@ INVALID_PHP2_OPTION="${RED}Lua chon cua ban khong chinh xac. Vui long chon lai.$
 SELECT_PHP_2="Lua chon phien ban PHP thu hai ban muon su dung:"
 LOGIN_NOTI1="HostVN Scripts — Cai dat va toi uu LEMP Stack tren Ubuntu"
 LOGIN_NOTI2="Neu can ho tro vui long truy cap ${AUTHOR_CONTACT}"
-LOGIN_NOTI3="Truoc khi dat cau hoi vui long xem Document: https://github.com/Circling5714/hostvn-script"
+LOGIN_NOTI3="Truoc khi dat cau hoi vui long xem Document: https://github.com/ngvannguyen/hostvn-script"
 LOGIN_NOTI4="De mo menu ban go lenh sau: hostvn"
 
 # Random Port
@@ -83,8 +84,8 @@ USR_DIR="/usr/share"
 # Get info VPS
 CPU_CORES=$(grep -c "processor" /proc/cpuinfo)
 RAM_TOTAL=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
-SWAP_TOTAL=$(awk '/SwapFree/ {print $2}' /proc/meminfo)
-PHP_MEM=${RAM_TOTAL}+${SWAP_TOTAL}
+SWAP_TOTAL=$(awk '/SwapTotal/ {print $2}' /proc/meminfo)
+PHP_MEM=$((RAM_TOTAL + SWAP_TOTAL))
 MAX_CLIENT=$((CPU_CORES * 1024))
 
 ############################################
@@ -196,7 +197,8 @@ option_change_ssh_port() {
             ;;
         "No")
             prompt_ssh="n"
-            SSH_PORT="22"
+            SSH_PORT=$(awk '/^Port[[:space:]]+[0-9]+/{print $2; exit}' /etc/ssh/sshd_config 2>/dev/null)
+            SSH_PORT="${SSH_PORT:-22}"
             break
             ;;
         *) printf "${RED}%s${NC}\n" "${WRONG_PHP_SELECT_2} $REPLY" ;;
@@ -304,7 +306,8 @@ install_nginx(){
     apt autoremove -y
     MODULE_PATH="/usr/share/nginx_module"
     mkdir -p "${MODULE_PATH}"
-    NGINX_VERSION=$(get_version_value "nginx_version")
+    NGINX_VERSION=$(curl -sL --max-time 10 "https://nginx.org/download/" | grep -oE 'nginx-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz' | sed 's/nginx-//;s/\.tar\.gz//' | sort -V | tail -n1)
+    [ -z "${NGINX_VERSION}" ] && NGINX_VERSION=$(get_version_value "nginx_version")
     ngx_cache_purge_version=$(get_version_value "ngx_cache_purge_version")
     more_clear_headers_v=$(get_version_value "more_clear_headers_v")
     nginx_module_vts_v=$(get_version_value "nginx_module_vts_v")
@@ -331,7 +334,7 @@ install_nginx(){
         "--user=nginx" \
         "--group=nginx" \
         "--prefix=/usr" \
-        "--sbin-path=/usr/sbin" \
+        "--sbin-path=/usr/sbin/nginx" \
         "--conf-path=/etc/nginx/nginx.conf" \
         "--pid-path=/var/run/nginx.pid" \
         "--http-log-path=/var/log/nginx/access_log" \
@@ -360,6 +363,11 @@ install_nginx(){
         printf "${RED}%s${NC}\n" "Huy cai dat."
         exit 1
     fi
+
+    # Khoa goi APT de apt upgrade khong de binary tu bien dich bang goi mac dinh (thieu module brotli, headers-more, vts...)
+    apt-mark hold nginx nginx-common nginx-core nginx-full 2>/dev/null || true
+    # Xoa bo repo nginx deb ngoai neu co de tranh xung dot va loi GPG/apt update
+    rm -f /etc/apt/sources.list.d/nginx.list /etc/apt/sources.list.d/nginx.sources 2>/dev/null || true
 
     if [[ -d "/usr/lib/nginx/modules" && ! -d "/etc/nginx/modules" ]]; then
         ln -s /usr/lib/nginx/modules /etc/nginx/modules
@@ -395,7 +403,7 @@ EOnginx_service
 }
 
 install_mariadb() {
-    apt-get install software-properties-common apt-transport-https ca-certificates curl -y
+    apt-get install software-properties-common apt-transport-https ca-certificates curl gnupg -y
 
     # Kiem tra repo MariaDB co ho tro phien ban Ubuntu nay khong,
     # neu chua co (VD: Ubuntu vua phat hanh) thi dung goi mariadb cua distro
@@ -418,36 +426,60 @@ EOmariadb_sources
     fi
 
     apt-get update -y
+    mkdir -p /run/mysqld
+    chown -R mysql:mysql /run/mysqld 2>/dev/null || true
+    chmod 755 /run/mysqld
     apt-get -y install mariadb-server mariadb-backup
 }
 
 install_php() {
-    # Chi them PPA ondrej/php neu PPA da ho tro phien ban Ubuntu nay
-    # (Ubuntu moi phat hanh co the chua duoc PPA ho tro -> dung PHP mac dinh cua distro)
-    if curl -sfI --max-time 15 "https://ppa.launchpadcontent.net/ondrej/php/ubuntu/dists/${UBUNTU_CODENAME}/Release" >/dev/null 2>&1; then
+    apt-get install -y ca-certificates curl gnupg lsb-release
+
+    # Uu tien kho packages.sury.org (Ondřej Surý da chuyen sang repo rieng, ho tro ca 22.04, 24.04 va 26.04 resolute)
+    # Neu packages.sury.org khong phan hoi, fallback sang Launchpad PPA
+    if curl -sfI --max-time 15 "https://packages.sury.org/php/dists/${UBUNTU_CODENAME}/Release" >/dev/null 2>&1; then
+        mkdir -p /etc/apt/keyrings
+        curl -fsSL https://packages.sury.org/php/apt.gpg | gpg --dearmor --yes -o /etc/apt/keyrings/sury-php.gpg
+        rm -f /etc/apt/sources.list.d/ondrej-ubuntu-php-*.list
+
+        cat > "/etc/apt/sources.list.d/php.sources" << EOphp_sources
+# Sury PHP repository
+X-Repolib-Name: Sury PHP
+Types: deb
+URIs: https://packages.sury.org/php/
+Suites: ${UBUNTU_CODENAME}
+Components: main
+Signed-By: /etc/apt/keyrings/sury-php.gpg
+EOphp_sources
+    elif curl -sfI --max-time 15 "https://ppa.launchpadcontent.net/ondrej/php/ubuntu/dists/${UBUNTU_CODENAME}/Release" >/dev/null 2>&1; then
         add-apt-repository -y ppa:ondrej/php
     else
-        printf "${RED}%s${NC}\n" "PPA ondrej/php chua ho tro Ubuntu ${OS_VER} (${UBUNTU_CODENAME})."
+        printf "${RED}%s${NC}\n" "Repo PHP chua ho tro Ubuntu ${OS_VER} (${UBUNTU_CODENAME})."
         printf "${RED}%s${NC}\n" "Script se dung PHP tu kho goi cua Ubuntu. Mot so phien ban PHP co the khong kha dung."
     fi
 
     apt-get update -y
 
-    apt-get -y install php"${PHP_VERSION}" php"${PHP_VERSION}"-fpm php"${PHP_VERSION}"-ldap php"${PHP_VERSION}"-zip \
-        php"${PHP_VERSION}"-cli php"${PHP_VERSION}"-mysql php"${PHP_VERSION}"-gd php"${PHP_VERSION}"-xml \
-        php"${PHP_VERSION}"-mbstring php"${PHP_VERSION}"-common php"${PHP_VERSION}"-soap \
-        php"${PHP_VERSION}"-curl php"${PHP_VERSION}"-bcmath php"${PHP_VERSION}"-snmp php"${PHP_VERSION}"-pspell \
-        php"${PHP_VERSION}"-gmp php"${PHP_VERSION}"-intl php"${PHP_VERSION}"-imap php"${PHP_VERSION}"-enchant \
-        php"${PHP_VERSION}"-xmlrpc php"${PHP_VERSION}"-tidy php"${PHP_VERSION}"-opcache php"${PHP_VERSION}"-cli \
-        php"${PHP_VERSION}"-dev php"${PHP_VERSION}"-imagick php"${PHP_VERSION}"-sqlite3
+    # 1. Cai dat cac goi cot loi
+    apt-get -y install php"${PHP_VERSION}" php"${PHP_VERSION}"-fpm php"${PHP_VERSION}"-cli php"${PHP_VERSION}"-common \
+        php"${PHP_VERSION}"-mysql php"${PHP_VERSION}"-gd php"${PHP_VERSION}"-xml \
+        php"${PHP_VERSION}"-mbstring php"${PHP_VERSION}"-curl php"${PHP_VERSION}"-zip \
+        php"${PHP_VERSION}"-soap php"${PHP_VERSION}"-bcmath php"${PHP_VERSION}"-intl \
+        php"${PHP_VERSION}"-opcache php"${PHP_VERSION}"-dev php"${PHP_VERSION}"-sqlite3 \
+        php"${PHP_VERSION}"-gmp php"${PHP_VERSION}"-ldap
+
+    # 2. Cai dat cac extension bo sung (khong dung script neu goi phu khong kha dung)
+    apt-get -y install php"${PHP_VERSION}"-imagick php"${PHP_VERSION}"-snmp \
+        php"${PHP_VERSION}"-pspell php"${PHP_VERSION}"-imap php"${PHP_VERSION}"-enchant \
+        php"${PHP_VERSION}"-xmlrpc php"${PHP_VERSION}"-tidy 2>/dev/null || true
 
     # Tu PHP 8.0 tro len, json da tich hop san, khong con goi rieng
     if [[ "${PHP_VERSION}" == 5.* || "${PHP_VERSION}" == 7.* ]]; then
-        apt -y install php"${PHP_VERSION}"-json
+        apt -y install php"${PHP_VERSION}"-json 2>/dev/null || true
     fi
 
     if [ "${PHP_VERSION}" == "5.6" ]; then
-        apt -y install php5.6-mcrypt
+        apt -y install php5.6-mcrypt 2>/dev/null || true
     fi
 
     if [ -f "/usr/lib/systemd/system/php${PHP_VERSION}-fpm.service" ]; then
@@ -478,21 +510,26 @@ install_php() {
 }
 
 install_php_2() {
-    apt-get -y install php"${PHP_VERSION_2}" php"${PHP_VERSION_2}"-fpm php"${PHP_VERSION_2}"-ldap php"${PHP_VERSION_2}"-zip \
-        php"${PHP_VERSION_2}"-cli php"${PHP_VERSION_2}"-mysql php"${PHP_VERSION_2}"-gd php"${PHP_VERSION_2}"-xml \
-        php"${PHP_VERSION_2}"-mbstring php"${PHP_VERSION_2}"-common php"${PHP_VERSION_2}"-soap \
-        php"${PHP_VERSION_2}"-curl php"${PHP_VERSION_2}"-bcmath php"${PHP_VERSION_2}"-snmp php"${PHP_VERSION_2}"-pspell \
-        php"${PHP_VERSION_2}"-gmp php"${PHP_VERSION_2}"-intl php"${PHP_VERSION_2}"-imap php"${PHP_VERSION_2}"-enchant \
-        php"${PHP_VERSION_2}"-xmlrpc php"${PHP_VERSION_2}"-tidy php"${PHP_VERSION_2}"-opcache php"${PHP_VERSION_2}"-cli \
-        php"${PHP_VERSION_2}"-dev php"${PHP_VERSION_2}"-imagick php"${PHP_VERSION_2}"-sqlite3
+    # 1. Cai dat cac goi cot loi
+    apt-get -y install php"${PHP_VERSION_2}" php"${PHP_VERSION_2}"-fpm php"${PHP_VERSION_2}"-cli php"${PHP_VERSION_2}"-common \
+        php"${PHP_VERSION_2}"-mysql php"${PHP_VERSION_2}"-gd php"${PHP_VERSION_2}"-xml \
+        php"${PHP_VERSION_2}"-mbstring php"${PHP_VERSION_2}"-curl php"${PHP_VERSION_2}"-zip \
+        php"${PHP_VERSION_2}"-soap php"${PHP_VERSION_2}"-bcmath php"${PHP_VERSION_2}"-intl \
+        php"${PHP_VERSION_2}"-opcache php"${PHP_VERSION_2}"-dev php"${PHP_VERSION_2}"-sqlite3 \
+        php"${PHP_VERSION_2}"-gmp php"${PHP_VERSION_2}"-ldap
+
+    # 2. Cai dat cac extension bo sung
+    apt-get -y install php"${PHP_VERSION_2}"-imagick php"${PHP_VERSION_2}"-snmp \
+        php"${PHP_VERSION_2}"-pspell php"${PHP_VERSION_2}"-imap php"${PHP_VERSION_2}"-enchant \
+        php"${PHP_VERSION_2}"-xmlrpc php"${PHP_VERSION_2}"-tidy 2>/dev/null || true
 
     # Tu PHP 8.0 tro len, json da tich hop san, khong con goi rieng
     if [[ "${PHP_VERSION_2}" == 5.* || "${PHP_VERSION_2}" == 7.* ]]; then
-        apt -y install php"${PHP_VERSION_2}"-json
+        apt -y install php"${PHP_VERSION_2}"-json 2>/dev/null || true
     fi
 
     if [ "${PHP_VERSION_2}" == "5.6" ]; then
-        apt -y install php5.6-mcrypt
+        apt -y install php5.6-mcrypt 2>/dev/null || true
     fi
 
     PHP2_RELEASE="yes"
@@ -579,7 +616,7 @@ CREATE DATABASE IF NOT EXISTS phpmyadmin;
 FLUSH PRIVILEGES;
 EOphpmyadmin_temp
 
-    mysql -u root -p"${sql_root_pass}" < /opt/phpmyadmin.temp
+    mysql -u root < /opt/phpmyadmin.temp
     rm -f /opt/phpmyadmin.temp
 
     if [[ -n "${LOCAL_DIR}" && -f "${LOCAL_DIR}/phpmyadmin.sql" ]]; then
@@ -587,7 +624,7 @@ EOphpmyadmin_temp
     else
         curl -o phpmyadmin.sql "${SOURCE_LINK}"/phpmyadmin.sql
     fi
-    mysql -u root -p"${sql_root_pass}" phpmyadmin < phpmyadmin.sql
+    mysql -u root phpmyadmin < phpmyadmin.sql
     rm -rf phpmyadmin.sql
 }
 
@@ -1103,6 +1140,7 @@ http {
 
     # Custom Response Headers
     more_set_headers 'Server: GITHUB.COM';
+    more_set_headers 'X-Frame-Options           "SAMEORIGIN" always';
     more_set_headers 'X-Content-Type-Options    "nosniff" always';
     more_set_headers 'X-XSS-Protection          "1; mode=block" always';
     more_set_headers 'Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always';
@@ -1119,6 +1157,7 @@ http {
     include /etc/nginx/extra/brotli.conf;
     include /etc/nginx/extra/ssl.conf;
     include /etc/nginx/extra/cloudflare.conf;
+    include /etc/nginx/extra/trusted_proxy*.conf;
     include /etc/nginx/web_apps.conf;
     include /etc/nginx/conf.d/*.conf;
     include /etc/nginx/redirect/*.conf;
@@ -2076,7 +2115,11 @@ server {
 }
 
 server {
-    listen ${RANDOM_ADMIN_PORT};
+    listen ${RANDOM_ADMIN_PORT} ssl;
+    http2 on;
+
+    ssl_certificate         /etc/nginx/ssl/server/server.crt;
+    ssl_certificate_key     /etc/nginx/ssl/server/server.key;
 
     server_name ${IPADDRESS};
 
@@ -2307,9 +2350,9 @@ php_admin_flag[log_errors] = on
 php_value[session.save_handler] = files
 php_value[session.save_path]    = /var/lib/php/session
 php_value[soap.wsdl_cache_dir]  = /var/lib/php/wsdlcache
-php_admin_value[disable_functions] = exec,system,passthru,shell_exec,dl,show_source,posix_kill,posix_mkfifo,posix_getpwuid,posix_setpgid,posix_setsid,posix_setuid,posix_setgid,posix_seteuid,posix_setegid,posix_uname
+php_admin_value[disable_functions] = exec,system,passthru,shell_exec,proc_close,proc_open,dl,popen,show_source,posix_kill,posix_mkfifo,posix_getpwuid,posix_setpgid,posix_setsid,posix_setuid,posix_setgid,posix_seteuid,posix_setegid,posix_uname
 ;php_admin_value[disable_functions] = exec,system,passthru,shell_exec,proc_close,proc_open,dl,popen,show_source,posix_kill,posix_mkfifo,posix_getpwuid,posix_setpgid,posix_setsid,posix_setuid,posix_setgid,posix_seteuid,posix_setegid,posix_uname
-;php_admin_value[open_basedir] = ${DEFAULT_DIR_TOOL}/:/tmp/:/var/tmp/:/dev/urandom:/usr/share/php/:/dev/shm:/var/lib/php/sessions/
+php_admin_value[open_basedir] = /usr/share/nginx/:/tmp/:/var/tmp/:/dev/urandom:/usr/share/php/:/dev/shm:/var/lib/php/sessions/:/usr/share/doc:/var/www/:/usr/local/apache2/htdocs/
 security.limit_extensions = .php
 EOwww_conf
 
@@ -2475,7 +2518,7 @@ character-set-server = utf8mb4
 datadir=/var/lib/mysql
 socket = /run/mysqld/mysqld.sock
 
-#bind-address=127.0.0.1
+bind-address=127.0.0.1
 
 tmpdir=/tmp
 
@@ -2639,8 +2682,28 @@ EOmy_cnf
     sql_root_pass=$(gen_pass)
     sql_admin_pass=$(gen_pass)
 
-    systemctl start mariadb
+    mkdir -p /run/mysqld
+    chown -R mysql:mysql /run/mysqld
+    chmod 755 /run/mysqld
+
+    systemctl restart mariadb
     systemctl enable mariadb
+
+    for _ in {1..20}; do
+        if [ -S /run/mysqld/mysqld.sock ] && (mysqladmin ping --socket=/run/mysqld/mysqld.sock --silent 2>/dev/null || mariadb-admin ping --socket=/run/mysqld/mysqld.sock --silent 2>/dev/null); then
+            break
+        fi
+        sleep 1
+    done
+
+    # Fallback neu MariaDB chua chay: tat innodb_use_native_aio phong truong hop container/kernel chan AIO
+    if [ ! -S /run/mysqld/mysqld.sock ]; then
+        if ! grep -q "innodb_use_native_aio" /etc/mysql/my.cnf 2>/dev/null; then
+            sed -i '/# innodb settings/a innodb_use_native_aio = 0' /etc/mysql/my.cnf
+            systemctl restart mariadb
+            sleep 3
+        fi
+    fi
 
     # Thay the mysql_secure_installation (prompt thay doi giua cac phien ban MariaDB).
     # Root van dang nhap duoc qua unix_socket (khong can mat khau khi la user root he thong)
@@ -2657,7 +2720,7 @@ EOsecure_sql
     Q2="GRANT ALL PRIVILEGES ON *.* TO 'admin'@'localhost' WITH GRANT OPTION;"
     Q3="FLUSH PRIVILEGES;"
     SQL="${Q1}${Q2}${Q3}"
-    mysql -uroot -p"${sql_root_pass}" -e "${SQL}"
+    mysql -u root -e "${SQL}"
 
     if [ -f "/usr/lib/systemd/system/mariadb.service" ]; then
         sed -i "s/LimitNOFILE=.*/LimitNOFILE=655350/g" /usr/lib/systemd/system/mariadb.service
@@ -2670,13 +2733,33 @@ EOsecure_sql
         sed -i "s/PrivateTmp=false/PrivateTmp=true/g" /lib/systemd/system/mariadb.service
         systemctl daemon-reload
     fi
+
+    # Create wrappers to silence MariaDB 11.4+ deprecation warnings
+    for cmd in mysql:mariadb mysqldump:mariadb-dump mysqlshow:mariadb-show mysqladmin:mariadb-admin mysqlcheck:mariadb-check mysqlimport:mariadb-import mysqlupgrade:mariadb-upgrade; do
+        legacy="${cmd%%:*}"
+        modern="${cmd##*:}"
+        cat > "/usr/local/bin/${legacy}" << EOF
+#!/bin/sh
+exec /usr/bin/${modern} "\$@"
+EOF
+        chmod +x "/usr/local/bin/${legacy}"
+    done
 }
 
 ############################################
 # Change SSH Port
 ############################################
 change_ssh_port() {
-    sed -i "s/#Port 22/Port ${SSH_PORT}/g" /etc/ssh/sshd_config
+    if grep -qE '^[#[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config; then
+        sed -i -E "s/^[#[:space:]]*Port[[:space:]]+[0-9]+/Port ${SSH_PORT}/g" /etc/ssh/sshd_config
+    else
+        echo "Port ${SSH_PORT}" >> /etc/ssh/sshd_config
+    fi
+    # Ubuntu 22.10+/24.04+ dung ssh.socket mac dinh tren port 22, bo qua Port trong sshd_config
+    if systemctl list-unit-files ssh.socket >/dev/null 2>&1; then
+        systemctl disable --now ssh.socket >/dev/null 2>&1 || true
+        systemctl enable ssh.service >/dev/null 2>&1 || true
+    fi
 }
 
 ############################################
@@ -2701,6 +2784,8 @@ gen_htpasswd() {
     htpasswd -b -c ${USR_DIR}/nginx/auth/.htpasswd admin "${ADMIN_TOOL_PWD}"
     chown -R nginx:nginx "${USR_DIR}"/nginx/auth
     chown -R nginx:nginx ${USR_DIR}/nginx/auth/.htpasswd
+    chmod 750 "${USR_DIR}"/nginx/auth
+    chmod 640 "${USR_DIR}"/nginx/auth/.htpasswd
 }
 
 ############################################
@@ -2754,10 +2839,7 @@ install_fail2ban() {
         rm -rf /etc/fail2ban/jail.d/defaults-debian.conf
     fi
 
-    ssh_port="ssh"
-    if [[ "$prompt_ssh" =~ ^([yY]) ]]; then
-        ssh_port=8282
-    fi
+    ssh_port="${SSH_PORT:-ssh}"
 
     mv /etc/fail2ban/jail.local /etc/fail2ban/jail.local."$(date +%Y-%m-%d)"
 
@@ -3193,7 +3275,7 @@ EOjail_local
 
     cat >>"/etc/fail2ban/jail.d/defaults.conf" <<END
 [DEFAULT]
-ignoreip   = 127.0.0.1
+ignoreip   = 127.0.0.1/8 ::1
 findtime   = 120s
 destemail  = ${ADMIN_EMAIL}
 sender     = ${ADMIN_EMAIL}
@@ -3206,7 +3288,7 @@ END
 enabled  = true
 filter   = nginx-http-auth
 port     = ${RANDOM_ADMIN_PORT}
-logpath  = /var/log/nginx/error.log;
+logpath  = /var/log/nginx/error.log
 maxretry = 5
 bantime  = 86400
 END
@@ -3385,30 +3467,16 @@ open_port() {
 y
 EOF
 
-    ufw allow ssh
+    if [[ "$prompt_ssh" =~ ^([yY]) ]]; then
+        ufw allow 8282/tcp
+    else
+        ufw allow "${SSH_PORT:-22}"/tcp
+    fi
+
     ufw allow http
     ufw allow https
     ufw allow 443/udp
-    ufw allow 20/tcp
-    ufw allow 21/tcp
-    ufw allow 25/tcp
-    ufw allow 53/tcp
-    ufw allow 110/tcp
-    ufw allow 143/tcp
-    ufw allow 993/tcp
-    ufw allow 995/tcp
-    ufw allow 9200/tcp
-    ufw allow 9300/tcp
-    ufw allow 465/tcp
-    ufw allow 587/tcp
     ufw allow "${RANDOM_ADMIN_PORT}"/tcp
-
-    ufw allow 20/udp
-    ufw allow 21/udp
-
-    if [[ "$prompt_ssh" =~ ^([yY]) ]]; then
-        ufw allow 8282/tcp
-    fi
 
     systemctl restart ufw
 }
@@ -3752,8 +3820,8 @@ printf "              Luu lai thong tin duoi day de truy cap SSH va phpMyAdmin  
 printf "                  ${RED}%s${NC}\n           \n" "De mo Menu su dung lenh: hostvn"
 printf "==========================================================================\n"
 printf "SSH  Port                    : %s\n" "${SSH_PORT}"
-printf "phpMyAdmin                   : %s\n" "http://${IPADDRESS}:${RANDOM_ADMIN_PORT}/phpmyadmin"
-printf "Link Opcache Dashboard       : %s\n" "http://${IPADDRESS}:${RANDOM_ADMIN_PORT}/opcache"
+printf "phpMyAdmin                   : %s\n" "https://${IPADDRESS}:${RANDOM_ADMIN_PORT}/phpmyadmin"
+printf "Link Opcache Dashboard       : %s\n" "https://${IPADDRESS}:${RANDOM_ADMIN_PORT}/opcache"
 echo "User phpMyAdmin va Admin Tool: admin                                   "
 printf "Password Admin tool          : %s\n" "${ADMIN_TOOL_PWD}"
 printf "Password phpMyAdmin          : %s\n" "${sql_admin_pass}"

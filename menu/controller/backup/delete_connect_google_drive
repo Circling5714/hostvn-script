@@ -16,7 +16,7 @@ source /var/hostvn/menu/helpers/function
 
 _confirm_destroy() {
     while true; do
-        read -r -p "Ban muon xoa remote ? (y/n) " prompt_destroy
+        read -r -p "Ban muon xoa remote ? (y/n) " prompt_destroy || exit 0
         echo
         if [[ "${prompt_destroy}" =~ ^([yY])$ || "${prompt_destroy}" =~ ^([nN])$ ]]; then
             break

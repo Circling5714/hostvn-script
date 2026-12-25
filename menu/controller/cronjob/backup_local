@@ -36,7 +36,7 @@ _input_backup_num(){
 
     while true
     do
-        read -r -p "Nhap vao lua chon cua ban [0 = Thoat]:" backup_num
+        read -r -p "Nhap vao lua chon cua ban [0 = Thoat]:" backup_num || exit 0
         echo
         if [[ "${backup_num}" =~ ^[0-9]+$ ]]; then
             break

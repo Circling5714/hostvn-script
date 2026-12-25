@@ -96,18 +96,22 @@ _run(){
             _create_php_new_config
             _edit_user_info
 
-            if nginx -t; then
-                systemctl reload nginx
-                systemctl restart php"${php_version_current}"-fpm
-                systemctl restart php"${php_version_new}"-fpm
+            if nginx_safe_reload reload; then
+                local php_rc=0
+                systemctl restart php"${php_version_current}"-fpm || php_rc=1
+                systemctl restart php"${php_version_new}"-fpm || php_rc=1
+                if [ "${php_rc}" -ne 0 ]; then
+                    printf "%s\n" "${RED}Khoi dong lai PHP-FPM that bai.${NC}"
+                    return 1
+                fi
 
                 #clear
                 printf "%s\n" "${GREEN}Thay doi phien ban PHP thanh cong.${NC}"
             else
                 #clear
-                nginx -t
                 printf "%s\n" "${RED}${lang_error_vhost}${NC}"
                 printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+                return 1
             fi
         fi
     else

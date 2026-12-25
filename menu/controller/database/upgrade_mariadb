@@ -1,0 +1,1253 @@
+#!/bin/bash
+
+######################################################################
+#           Auto Install & Optimize LEMP Stack on Ubuntu             #
+#                                                                    #
+#                Author: Sanvv - HOSTVN Technical                    #
+#                  Website: https://hostvn.vn                        #
+#                                                                    #
+#              Please do not remove copyright. Thank!                #
+#  Please do not copy under any circumstance for commercial reason!  #
+######################################################################
+
+MARIADB_UPG_SOURCED=0
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    MARIADB_UPG_SOURCED=1
+fi
+
+if [ -z "${GREEN:-}" ] && [ -f /var/hostvn/menu/helpers/variable_common ]; then
+    # shellcheck source=/var/hostvn/menu/helpers/variable_common
+    source /var/hostvn/menu/helpers/variable_common
+fi
+
+RED="${RED:-}"
+GREEN="${GREEN:-}"
+NC="${NC:-}"
+FILE_INFO="${FILE_INFO:-/var/hostvn/.hostvn.conf}"
+UPDATE_LINK="${HOSTVN_SCRIPT_LINK:-${UPDATE_LINK:-https://ngvannguyen.github.io/hostvn-script}}"
+SELECT_OPTION="${SELECT_OPTION:-Nhap vao lua chon cua ban [0 = Quay lai]:}"
+WRONG_OPTION="${WRONG_OPTION:-Lua chon khong hop le. Vui long chon lai.}"
+
+MDB_LOCK_FILE="/var/lock/hostvn_mariadb_upgrade.lock"
+MDB_AUTH_FILE=""
+MDB_LOCK_HELD=0
+MDB_POLICY_RCD_ACTIVE=0
+MDB_POLICY_RCD_BAK=""
+
+_mdb_policy_rcd_enable() {
+    [ "${MDB_POLICY_RCD_ACTIVE:-0}" -eq 1 ] && return 0
+    if [ -e /usr/sbin/policy-rc.d ] || [ -L /usr/sbin/policy-rc.d ]; then
+        MDB_POLICY_RCD_BAK=$(mktemp /tmp/hostvn_policy_rcd.XXXXXX) || return 1
+        cp -a /usr/sbin/policy-rc.d "${MDB_POLICY_RCD_BAK}" || { rm -f "${MDB_POLICY_RCD_BAK}"; MDB_POLICY_RCD_BAK=""; return 1; }
+    fi
+    rm -f /usr/sbin/policy-rc.d
+    cat > /usr/sbin/policy-rc.d <<'EOF'
+#!/bin/sh
+# hostvn-mariadb-upgrade
+exit 101
+EOF
+    chmod 755 /usr/sbin/policy-rc.d
+    MDB_POLICY_RCD_ACTIVE=1
+    return 0
+}
+
+_mdb_policy_rcd_disable() {
+    [ "${MDB_POLICY_RCD_ACTIVE:-0}" -eq 1 ] || return 0
+    rm -f /usr/sbin/policy-rc.d
+    if [ -n "${MDB_POLICY_RCD_BAK:-}" ] && { [ -e "${MDB_POLICY_RCD_BAK}" ] || [ -L "${MDB_POLICY_RCD_BAK}" ]; }; then
+        cp -a "${MDB_POLICY_RCD_BAK}" /usr/sbin/policy-rc.d
+        rm -f "${MDB_POLICY_RCD_BAK}"
+    fi
+    MDB_POLICY_RCD_BAK=""
+    MDB_POLICY_RCD_ACTIVE=0
+    return 0
+}
+
+_mdb_restore_regular_my_cnf() {
+    local src_cnf="$1"
+    if [ -f "${src_cnf}" ] && [ ! -L "${src_cnf}" ]; then
+        if [ -L /etc/mysql/my.cnf ] || [ ! -f /etc/mysql/my.cnf ]; then
+            _mdb_log_info "Phat hien /etc/mysql/my.cnf bi thay bang symlink/mat sau apt; dang khoi phuc file cau hinh HostVN..."
+            rm -f /etc/mysql/my.cnf
+            cp -a "${src_cnf}" /etc/mysql/my.cnf || return 1
+        elif ! cmp -s "${src_cnf}" /etc/mysql/my.cnf; then
+            _mdb_log_info "Khoi phuc cau hinh HostVN /etc/mysql/my.cnf..."
+            cp -a "${src_cnf}" /etc/mysql/my.cnf || return 1
+        fi
+    fi
+    return 0
+}
+
+_mdb_cleanup() {
+    _mdb_policy_rcd_disable
+    if [ -n "${MDB_AUTH_FILE:-}" ] && [ -f "${MDB_AUTH_FILE}" ]; then
+        rm -f "${MDB_AUTH_FILE}"
+    fi
+    MDB_AUTH_FILE=""
+    if [ "${MDB_LOCK_HELD:-0}" -eq 1 ]; then
+        exec 8>&- 2>/dev/null || true
+        MDB_LOCK_HELD=0
+    fi
+}
+
+_mdb_log_info() {
+    printf "%s[INFO]%s %s\n" "${GREEN}" "${NC}" "$1"
+}
+
+_mdb_log_warn() {
+    printf "%s[WARN]%s %s\n" "${RED}" "${NC}" "$1" >&2
+}
+
+_mdb_log_err() {
+    printf "%s[ERROR]%s %s\n" "${RED}" "${NC}" "$1" >&2
+}
+
+_mdb_client_bin() {
+    command -v mariadb 2>/dev/null || command -v mysql 2>/dev/null || true
+}
+
+_mdb_dump_bin() {
+    command -v mariadb-dump 2>/dev/null || command -v mysqldump 2>/dev/null || true
+}
+
+_mdb_upgrade_bin() {
+    command -v mariadb-upgrade 2>/dev/null || command -v mysql_upgrade 2>/dev/null || true
+}
+
+_mdb_auth_init() {
+    local client pwd esc_pwd u
+    if [ -n "${MDB_AUTH_FILE:-}" ] && [ -f "${MDB_AUTH_FILE}" ]; then
+        rm -f "${MDB_AUTH_FILE}"
+    fi
+    MDB_AUTH_FILE=""
+
+    client=$(_mdb_client_bin)
+    [ -n "${client}" ] || { _mdb_log_err "Khong tim thay binary mariadb/mysql."; return 1; }
+
+    # Uu tien xac thuc root qua unix_socket (khong can mat khau)
+    if "${client}" -Nse "SELECT 1;" >/dev/null 2>&1; then
+        MDB_AUTH_FILE=""
+        return 0
+    fi
+
+    # Fallback: doc mysql_pwd vao file tam chmod 600 (tuyet doi khong truyen -p tren CLI)
+    if [ ! -f "${FILE_INFO}" ]; then
+        _mdb_log_err "Khong the ket noi MariaDB qua unix_socket va khong tim thay ${FILE_INFO}."
+        return 1
+    fi
+
+    pwd=$(awk -F= '$1=="mysql_pwd"{sub(/^[^=]*=/,""); print; exit}' "${FILE_INFO}" 2>/dev/null)
+    if [ -z "${pwd}" ]; then
+        _mdb_log_err "Khong the ket noi MariaDB qua unix_socket va khong co thong tin xac thuc."
+        return 1
+    fi
+
+    esc_pwd="${pwd//\\/\\\\}"
+    esc_pwd="${esc_pwd//\"/\\\"}"
+
+    MDB_AUTH_FILE=$(mktemp /tmp/hostvn_mdb_auth.XXXXXX) || return 1
+    chmod 600 "${MDB_AUTH_FILE}"
+    chown root:root "${MDB_AUTH_FILE}" 2>/dev/null || true
+
+    for u in admin root; do
+        printf '[client]\nuser="%s"\npassword="%s"\n' "${u}" "${esc_pwd}" > "${MDB_AUTH_FILE}"
+        if "${client}" --defaults-extra-file="${MDB_AUTH_FILE}" -Nse "SELECT 1;" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+
+    rm -f "${MDB_AUTH_FILE}"
+    MDB_AUTH_FILE=""
+    _mdb_log_err "Khong the xac thuc ket noi MariaDB."
+    return 1
+}
+
+_mdb_exec() {
+    local client
+    client=$(_mdb_client_bin)
+    [ -n "${client}" ] || return 1
+    if [ -n "${MDB_AUTH_FILE:-}" ] && [ -f "${MDB_AUTH_FILE}" ]; then
+        "${client}" --defaults-extra-file="${MDB_AUTH_FILE}" "$@"
+    else
+        "${client}" "$@"
+    fi
+}
+
+_mdb_validate_config() {
+    local bin
+    bin=$(command -v mariadbd 2>/dev/null || command -v mysqld 2>/dev/null || true)
+    [ -n "${bin}" ] || return 0
+
+    if "${bin}" --no-defaults --help --verbose 2>/dev/null | grep -q -- '--validate-config'; then
+        "${bin}" --user=mysql --validate-config
+    else
+        "${bin}" --user=mysql --verbose --help >/dev/null
+    fi
+}
+
+_mdb_ensure_container_aio() {
+    if [ "${MDB_IS_CONTAINER:-0}" -ne 1 ] || [ ! -f /etc/mysql/my.cnf ]; then
+        return 0
+    fi
+    if grep -qE '^[[:space:]]*innodb_use_native_aio[[:space:]]*=' /etc/mysql/my.cnf 2>/dev/null; then
+        return 0
+    fi
+    _mdb_log_info "Phat hien moi truong container: bo sung innodb_use_native_aio = 0 vao /etc/mysql/my.cnf"
+    if grep -q '# innodb settings' /etc/mysql/my.cnf; then
+        sed -i '/# innodb settings/a innodb_use_native_aio = 0' /etc/mysql/my.cnf
+    elif grep -q '^\[mysqld\]' /etc/mysql/my.cnf; then
+        sed -i '/^\[mysqld\]/a innodb_use_native_aio = 0' /etc/mysql/my.cnf
+    else
+        printf '\n[mysqld]\ninnodb_use_native_aio = 0\n' >> /etc/mysql/my.cnf
+    fi
+}
+
+_mdb_wait_ready() {
+    local timeout="${1:-30}" i=0 ping_bin
+    ping_bin=$(command -v mariadb-admin 2>/dev/null || command -v mysqladmin 2>/dev/null || true)
+    while [ "${i}" -lt "${timeout}" ]; do
+        if systemctl is-active --quiet mariadb; then
+            if [ -n "${ping_bin}" ]; then
+                if [ -n "${MDB_AUTH_FILE:-}" ] && [ -f "${MDB_AUTH_FILE}" ]; then
+                    "${ping_bin}" --defaults-extra-file="${MDB_AUTH_FILE}" ping --silent >/dev/null 2>&1 && return 0
+                else
+                    "${ping_bin}" ping --silent >/dev/null 2>&1 && return 0
+                fi
+            elif _mdb_exec -Nse "SELECT 1;" >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+_mdb_wait_stopped() {
+    local timeout="${1:-60}" i=0
+    while [ "${i}" -lt "${timeout}" ]; do
+        if ! systemctl is-active --quiet mariadb; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+_mdb_ensure_compat_wrappers() {
+    local pair legacy modern
+    for pair in mysql:mariadb mysqldump:mariadb-dump mysqlshow:mariadb-show mysqladmin:mariadb-admin mysqlcheck:mariadb-check mysqlimport:mariadb-import mysql_upgrade:mariadb-upgrade; do
+        legacy="${pair%%:*}"
+        modern="${pair##*:}"
+        if ! command -v "${legacy}" >/dev/null 2>&1 && [ -x "/usr/bin/${modern}" ]; then
+            cat > "/usr/local/bin/${legacy}" <<EOF
+#!/bin/sh
+exec /usr/bin/${modern} "\$@"
+EOF
+            chmod 755 "/usr/local/bin/${legacy}"
+        fi
+    done
+
+    local bin missing=0
+    for bin in mariadb mariadb-dump mariadb-upgrade mysql mysqldump; do
+        if ! command -v "${bin}" >/dev/null 2>&1; then
+            _mdb_log_warn "Thieu lenh/symlink tuong thich: ${bin}"
+            missing=1
+        fi
+    done
+    return "${missing}"
+}
+
+_mdb_resolve_target_series() {
+    local script_dir repo_ver ver=""
+    if [ -n "${MDB_TARGET_OVERRIDE:-}" ]; then
+        ver="${MDB_TARGET_OVERRIDE}"
+    else
+        script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+        repo_ver="${script_dir}/../../../version"
+        if [ -f "${repo_ver}" ]; then
+            ver=$(grep '^mariadb_version=' "${repo_ver}" 2>/dev/null | head -n1 | cut -d'=' -f2 | tr -d '\r')
+        fi
+        if [ -z "${ver}" ] && [ -f /var/hostvn/version ]; then
+            ver=$(grep '^mariadb_version=' /var/hostvn/version 2>/dev/null | head -n1 | cut -d'=' -f2 | tr -d '\r')
+        fi
+        if [ -z "${ver}" ]; then
+            ver=$(curl -fsS --max-time 15 "${UPDATE_LINK}/version?t=$(date +%s)" 2>/dev/null | grep '^mariadb_version=' | head -n1 | cut -d'=' -f2 | tr -d '\r')
+        fi
+        ver="${ver:-11.8}"
+    fi
+
+    if [[ ! "${ver}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        _mdb_log_err "Phien ban muc tieu khong hop le: '${ver}' (can dang X.Y, VD: 11.8)."
+        return 1
+    fi
+    MDB_TARGET_SERIES="${ver}"
+    return 0
+}
+
+_mdb_preflight() {
+    if [ "$(id -u)" -ne 0 ]; then
+        _mdb_log_err "Script phai chay voi quyen root."
+        return 1
+    fi
+
+    if ! dpkg-query -W -f='${Status}\n' mariadb-server 2>/dev/null | grep -q '^install ok installed$'; then
+        _mdb_log_err "Khong tim thay goi mariadb-server dang cai dat."
+        return 1
+    fi
+
+    local audit_out
+    audit_out=$(dpkg --audit 2>/dev/null || true)
+    if [ -n "${audit_out}" ]; then
+        _mdb_log_err "Trang thai dpkg dang bi gian doan. Hay chay 'dpkg --configure -a' truoc."
+        printf "%s\n" "${audit_out}" >&2
+        return 1
+    fi
+
+    MDB_OLD_PKG_VER=$(dpkg-query -W -f='${Version}\n' mariadb-server 2>/dev/null)
+    MDB_OLD_VERSION="${MDB_OLD_PKG_VER#*:}"
+    MDB_OLD_VERSION="${MDB_OLD_VERSION%%+*}"
+    MDB_OLD_VERSION="${MDB_OLD_VERSION%%-*}"
+    MDB_OLD_SERIES=$(printf "%s" "${MDB_OLD_VERSION}" | awk -F. '{print $1 "." $2}')
+
+    _mdb_resolve_target_series || return 1
+
+    if dpkg --compare-versions "${MDB_TARGET_SERIES}" lt "${MDB_OLD_SERIES}"; then
+        _mdb_log_err "Khong cho phep ha cap nhanh (${MDB_OLD_SERIES} -> ${MDB_TARGET_SERIES}) qua luong upgrade. Hay dung --rollback."
+        return 1
+    fi
+
+    MDB_CODENAME=""
+    if [ -f /etc/os-release ]; then
+        MDB_CODENAME=$(awk -F= '$1=="VERSION_CODENAME"{gsub(/"/,"",$2); print $2; exit}' /etc/os-release 2>/dev/null)
+    fi
+    if [ -z "${MDB_CODENAME}" ] && command -v lsb_release >/dev/null 2>&1; then
+        MDB_CODENAME=$(lsb_release -cs 2>/dev/null || true)
+    fi
+    if [[ ! "${MDB_CODENAME}" =~ ^[a-z0-9_-]+$ ]]; then
+        _mdb_log_err "Khong xac dinh duoc Ubuntu codename hop le."
+        return 1
+    fi
+
+    MDB_REPO_URL="https://deb.mariadb.org/${MDB_TARGET_SERIES}/ubuntu/dists/${MDB_CODENAME}/Release"
+    if ! curl -sfI --max-time 15 "${MDB_REPO_URL}" >/dev/null 2>&1; then
+        _mdb_log_err "Repo MariaDB ${MDB_TARGET_SERIES} khong ho tro hoac khong truy cap duoc: ${MDB_REPO_URL}"
+        return 1
+    fi
+
+    MDB_UPGRADE_PKGS=(mariadb-server mariadb-client)
+    if dpkg-query -W -f='${Status}\n' mariadb-backup 2>/dev/null | grep -q '^install ok installed$'; then
+        MDB_UPGRADE_PKGS+=(mariadb-backup)
+    fi
+
+    MDB_CANDIDATE_VER=$(apt-cache policy mariadb-server 2>/dev/null | awk '/Candidate:/ {print $2; exit}')
+    MDB_REPO_MATCHES=0
+    if grep -rqs "deb.mariadb.org/${MDB_TARGET_SERIES}/ubuntu" /etc/apt/sources.list.d/ 2>/dev/null; then
+        MDB_REPO_MATCHES=1
+    fi
+
+    local sim_out
+    if ! sim_out=$(apt-get -s install "${MDB_UPGRADE_PKGS[@]}" 2>&1); then
+        _mdb_log_err "Mo phong apt-get -s that bai:"
+        printf "%s\n" "${sim_out}" >&2
+        return 1
+    fi
+    MDB_SIM_SUMMARY=$(printf "%s\n" "${sim_out}" | grep -E '^[0-9]+ upgraded,' | tail -n1)
+
+    if [ ! -d /var/lib/mysql ]; then
+        _mdb_log_err "Khong tim thay thu muc du lieu /var/lib/mysql."
+        return 1
+    fi
+
+    local check_mount="/var/hostvn"
+    [ -d "${check_mount}" ] || check_mount="/var"
+    MDB_AVAIL_KB=$(df -Pk "${check_mount}" | awk 'NR==2 {print $4}')
+    if [ "${MDB_NO_DB_BACKUP:-0}" -eq 1 ]; then
+        MDB_DATADIR_KB=0
+        MDB_REQ_KB=$((50 * 1024))
+        if [ -z "${MDB_AVAIL_KB}" ]; then
+            _mdb_log_err "Khong kiem tra duoc dung luong trong tai ${check_mount}."
+            return 1
+        fi
+        if [ "${MDB_AVAIL_KB}" -lt "${MDB_REQ_KB}" ]; then
+            _mdb_log_err "Khong du dung luong trong tai ${check_mount}: can >= 50MB (cho config/metadata/apt cache), hien con $((MDB_AVAIL_KB / 1024))MB."
+            return 1
+        fi
+    else
+        MDB_DATADIR_KB=$(du -sk /var/lib/mysql | awk '{print $1}')
+        MDB_REQ_KB=$(( (MDB_DATADIR_KB * 22 + 9) / 10 ))
+        if [ -z "${MDB_DATADIR_KB}" ] || [ "${MDB_DATADIR_KB}" -le 0 ] || [ -z "${MDB_AVAIL_KB}" ]; then
+            _mdb_log_err "Khong kiem tra duoc dung luong /var/lib/mysql hoac ${check_mount}."
+            return 1
+        fi
+        if [ "${MDB_AVAIL_KB}" -lt "${MDB_REQ_KB}" ]; then
+            _mdb_log_err "Khong du dung luong trong tai ${check_mount}: can >= $((MDB_REQ_KB / 1024))MB (2.2x datadir $((MDB_DATADIR_KB / 1024))MB), hien con $((MDB_AVAIL_KB / 1024))MB."
+            return 1
+        fi
+    fi
+
+    MDB_IS_CONTAINER=0
+    if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container >/dev/null 2>&1; then
+        MDB_IS_CONTAINER=1
+    fi
+
+    if ! systemctl is-active --quiet mariadb; then
+        _mdb_log_err "Dich vu mariadb hien khong chay (inactive). Hay kiem tra trang thai truoc khi nang cap."
+        return 1
+    fi
+
+    _mdb_auth_init || return 1
+
+    printf "\n%s=== Pre-flight Check MariaDB Upgrade ===%s\n" "${GREEN}" "${NC}"
+    printf "  Installed : %s (%s)\n" "${MDB_OLD_VERSION}" "${MDB_OLD_PKG_VER}"
+    printf "  Candidate : %s\n" "${MDB_CANDIDATE_VER:-unknown}"
+    printf "  Target    : MariaDB %s (%s) [Repo OK]\n" "${MDB_TARGET_SERIES}" "${MDB_CODENAME}"
+    printf "  Repo sync : %s\n" "$([ "${MDB_REPO_MATCHES}" -eq 1 ] && echo "Da tro toi ${MDB_TARGET_SERIES}" || echo "Se chuyen sang ${MDB_TARGET_SERIES}")"
+    printf "  APT dry   : %s\n" "${MDB_SIM_SUMMARY:-OK}"
+    if [ "${MDB_NO_DB_BACKUP:-0}" -eq 1 ]; then
+        printf "  Disk      : bo qua kiem tra 2.2x datadir (--no-db-backup), can>=50MB, trong=%dMB [OK]\n" "$((MDB_AVAIL_KB / 1024))"
+    else
+        printf "  Disk      : datadir=%dMB, can>=%dMB (2.2x), trong=%dMB [OK]\n" "$((MDB_DATADIR_KB / 1024))" "$((MDB_REQ_KB / 1024))" "$((MDB_AVAIL_KB / 1024))"
+    fi
+    printf "  Container : %s\n" "$([ "${MDB_IS_CONTAINER}" -eq 1 ] && echo "Co (se ep innodb_use_native_aio = 0)" || echo "Khong")"
+    if [ "${MDB_NO_DB_BACKUP:-0}" -eq 1 ]; then
+        printf "  Backup    : Config/metadata only (--no-db-backup)\n\n"
+    else
+        printf "  Backup    : /var/hostvn/mariadb_backup_<timestamp> (2 lop: SQL dump + cold snapshot)\n\n"
+    fi
+    return 0
+}
+
+_mdb_backup() {
+    local ts dump_bin dump_file dump_size db_backup=1
+    [ "${MDB_NO_DB_BACKUP:-0}" -eq 1 ] && db_backup=0
+    ts=$(date +%Y%m%d_%H%M%S)
+    MDB_BACKUP_DIR="/var/hostvn/mariadb_backup_${ts}"
+
+    install -d -m 700 -o root -g root "${MDB_BACKUP_DIR}" || return 1
+
+    if [ "${db_backup}" -eq 1 ]; then
+        # Layer 1: Logical SQL dump
+        dump_bin=$(_mdb_dump_bin)
+        if [ -z "${dump_bin}" ]; then
+            _mdb_log_err "Khong tim thay mariadb-dump/mysqldump."
+            return 1
+        fi
+
+        dump_file="${MDB_BACKUP_DIR}/all_databases.sql.gz"
+        _mdb_log_info "[Backup 1/2] Dang tao logical SQL dump toan bo database..."
+        local dump_cmd=("${dump_bin}")
+        if [ -n "${MDB_AUTH_FILE:-}" ] && [ -f "${MDB_AUTH_FILE}" ]; then
+            dump_cmd+=(--defaults-extra-file="${MDB_AUTH_FILE}")
+        fi
+
+        local dump_rc=1
+        (
+            umask 077
+            "${dump_cmd[@]}" --all-databases --single-transaction --routines --triggers --events \
+                | gzip -c > "${dump_file}"
+            ps=("${PIPESTATUS[@]}")
+            [ "${ps[0]}" -eq 0 ] && [ "${ps[1]}" -eq 0 ]
+        ) && dump_rc=0 || dump_rc=1
+
+        dump_size=0
+        [ -f "${dump_file}" ] && dump_size=$(stat -c%s "${dump_file}" 2>/dev/null || echo 0)
+
+        if [ "${dump_rc}" -ne 0 ] || [ ! -s "${dump_file}" ] || [ "${dump_size}" -le 20 ] || ! gzip -t "${dump_file}" 2>/dev/null; then
+            rm -f "${dump_file}"
+            _mdb_log_err "Logical SQL dump that bai hoac file rong (${dump_size} bytes). Da xoa file loi va huy nang cap."
+            return 1
+        fi
+        chmod 600 "${dump_file}"
+        chown root:root "${dump_file}"
+        _mdb_log_info "Logical dump OK: ${dump_file} ($((dump_size / 1024)) KB)"
+
+        # Layer 2: Metadata + Config + Repo + Cold Physical Snapshot
+        _mdb_log_info "[Backup 2/2] Dang luu metadata goi, cau hinh va cold snapshot /var/lib/mysql..."
+    else
+        _mdb_log_info "[Backup Config-only] Dang luu metadata goi, cau hinh va apt sources (bo qua backup DB)..."
+    fi
+    dpkg-query -W -f='${Status}\t${Package}=${Version}\n' 'mariadb*' 'galera*' 'libmariadb*' 'mysql-common' 2>/dev/null \
+        | awk '$1=="install" && $2=="ok" && $3=="installed" {print $NF}' \
+        | sort -u > "${MDB_BACKUP_DIR}/pkg_versions.txt"
+    chmod 600 "${MDB_BACKUP_DIR}/pkg_versions.txt"
+    chown root:root "${MDB_BACKUP_DIR}/pkg_versions.txt"
+
+    if [ ! -s "${MDB_BACKUP_DIR}/pkg_versions.txt" ]; then
+        _mdb_log_err "Khong luu duoc danh sach phien ban goi mariadb."
+        return 1
+    fi
+
+    # Best-effort: luu goi .deb cu tu cache cuc bo / apt index de phuc vu rollback exact-version
+    mkdir -p "${MDB_BACKUP_DIR}/debs"
+    local spec pkg ver ver_esc
+    while IFS= read -r spec; do
+        [ -z "${spec}" ] && continue
+        pkg="${spec%%=*}"
+        ver="${spec#*=}"
+        ver_esc="${ver//:/%3a}"
+        find /var/cache/apt/archives -maxdepth 1 -type f -name "${pkg}_${ver_esc}_*.deb" \
+            -exec cp -a {} "${MDB_BACKUP_DIR}/debs/" \; 2>/dev/null || true
+        if ! compgen -G "${MDB_BACKUP_DIR}/debs/${pkg}_${ver_esc}_*.deb" >/dev/null 2>&1; then
+            ( cd "${MDB_BACKUP_DIR}/debs" && apt-get download "${spec}" >/dev/null 2>&1 ) || true
+        fi
+    done < "${MDB_BACKUP_DIR}/pkg_versions.txt"
+
+    cat > "${MDB_BACKUP_DIR}/meta.env" <<EOF
+BACKUP_TS=${ts}
+OLD_VERSION=${MDB_OLD_VERSION}
+OLD_PKG_VER=${MDB_OLD_PKG_VER}
+OLD_SERIES=${MDB_OLD_SERIES}
+TARGET_SERIES=${MDB_TARGET_SERIES}
+UBUNTU_CODENAME=${MDB_CODENAME}
+IS_CONTAINER=${MDB_IS_CONTAINER}
+DB_BACKUP=${db_backup}
+EOF
+    chmod 600 "${MDB_BACKUP_DIR}/meta.env"
+    chown root:root "${MDB_BACKUP_DIR}/meta.env"
+
+    cp -a /etc/mysql "${MDB_BACKUP_DIR}/etc_mysql" || { _mdb_log_err "Sao luu /etc/mysql that bai."; return 1; }
+
+    mkdir -p "${MDB_BACKUP_DIR}/apt_sources" "${MDB_BACKUP_DIR}/apt_keyrings"
+    find /etc/apt/sources.list.d -maxdepth 1 \( -type f -o -type l \) -iname '*mariadb*' -exec cp -a {} "${MDB_BACKUP_DIR}/apt_sources/" \; 2>/dev/null || true
+    find /etc/apt/keyrings -maxdepth 1 \( -type f -o -type l \) -iname '*mariadb*' -exec cp -a {} "${MDB_BACKUP_DIR}/apt_keyrings/" \; 2>/dev/null || true
+
+    if [ "${db_backup}" -eq 1 ]; then
+        # Clean InnoDB shutdown truoc khi copy physical datadir
+        if ! _mdb_exec -e "SET GLOBAL innodb_fast_shutdown = 0;"; then
+            _mdb_log_err "Khong dat duoc innodb_fast_shutdown = 0. Huy nang cap."
+            return 1
+        fi
+
+        _mdb_log_info "Dang dung MariaDB de chup cold snapshot..."
+        if ! systemctl stop mariadb || ! _mdb_wait_stopped 60; then
+            _mdb_log_err "Khong dung duoc MariaDB trong 60s. Huy nang cap."
+            return 1
+        fi
+
+        if ! cp -a /var/lib/mysql "${MDB_BACKUP_DIR}/mysql_datadir"; then
+            _mdb_log_err "Sao chep cold snapshot /var/lib/mysql that bai. Dang khoi dong lai MariaDB..."
+            rm -rf "${MDB_BACKUP_DIR:?}/mysql_datadir"
+            systemctl start mariadb 2>/dev/null || true
+            return 1
+        fi
+    fi
+
+    chmod 700 "${MDB_BACKUP_DIR}"
+    chown root:root "${MDB_BACKUP_DIR}"
+    if [ "${db_backup}" -eq 1 ]; then
+        _mdb_log_info "Da hoan tat backup 2 lop tai: ${MDB_BACKUP_DIR}"
+    else
+        _mdb_log_info "Da hoan tat backup config/metadata (khong backup DB) tai: ${MDB_BACKUP_DIR}"
+    fi
+    return 0
+}
+
+_mdb_print_manual_recovery() {
+    local bdir="$1" fail_dir="${2:-}"
+    _mdb_log_err "Rollback tu dong khong the hoan tat. Du lieu goc van duoc bao toan!"
+    printf "  Backup dir : %s\n" "${bdir}" >&2
+    [ -n "${fail_dir}" ] && printf "  Failed dir : %s\n" "${fail_dir}" >&2
+    if [ -f "${bdir}/all_databases.sql.gz" ]; then
+        printf "  Khoi phuc thu cong bang SQL dump (sau khi cai lai mariadb-server):\n" >&2
+        printf "    gzip -dc \"%s/all_databases.sql.gz\" | mariadb\n" "${bdir}" >&2
+    else
+        printf "  Ban backup nay khong chua SQL dump (--no-db-backup). Hay revert Proxmox/VM snapshot neu can.\n" >&2
+    fi
+}
+
+_mdb_ensure_keyring() {
+    local key_tmp
+    mkdir -p /etc/apt/keyrings
+    if [ ! -s /etc/apt/keyrings/mariadb-keyring.pgp ]; then
+        key_tmp=$(mktemp /tmp/mariadb_key.XXXXXX) || return 1
+        if ! curl -fsSL --max-time 15 https://mariadb.org/mariadb_release_signing_key.pgp -o "${key_tmp}" || [ ! -s "${key_tmp}" ]; then
+            rm -f "${key_tmp}"
+            _mdb_log_err "Tai GPG key MariaDB that bai."
+            return 1
+        fi
+        chmod 644 "${key_tmp}"
+        mv "${key_tmp}" /etc/apt/keyrings/mariadb-keyring.pgp
+    fi
+    return 0
+}
+
+_rollback_mariadb() {
+    local backup_dir="${1%/}"
+    local datadir_untouched="${2:-}"
+    if [ -z "${backup_dir}" ] || [ ! -d "${backup_dir}" ]; then
+        _mdb_log_err "Thu muc backup khong hop le: '${backup_dir}'"
+        return 1
+    fi
+    backup_dir=$(cd "${backup_dir}" && pwd)
+    case "${backup_dir}" in
+        /|/var|/var/lib|/var/lib/mysql|/etc|/etc/mysql)
+            _mdb_log_err "Tu choi duong dan khong an toan: '${backup_dir}'"
+            return 1
+            ;;
+    esac
+    local old_series="" target_series="" old_version="" old_pkg_ver="" old_codename="" db_backup="1" fail_ts fail_mysql_dir="" fail_etc_dir=""
+    if [ -f "${backup_dir}/meta.env" ]; then
+        old_series=$(awk -F= '$1=="OLD_SERIES"{print $2; exit}' "${backup_dir}/meta.env" 2>/dev/null)
+        target_series=$(awk -F= '$1=="TARGET_SERIES"{print $2; exit}' "${backup_dir}/meta.env" 2>/dev/null)
+        old_version=$(awk -F= '$1=="OLD_VERSION"{print $2; exit}' "${backup_dir}/meta.env" 2>/dev/null)
+        old_pkg_ver=$(awk -F= '$1=="OLD_PKG_VER"{print $2; exit}' "${backup_dir}/meta.env" 2>/dev/null)
+        old_codename=$(awk -F= '$1=="UBUNTU_CODENAME"{print $2; exit}' "${backup_dir}/meta.env" 2>/dev/null)
+        db_backup=$(awk -F= '$1=="DB_BACKUP"{print $2; exit}' "${backup_dir}/meta.env" 2>/dev/null)
+    fi
+    [ "${db_backup}" = "0" ] || db_backup="1"
+    [[ "${old_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || old_version=""
+    [[ "${old_series}" =~ ^[0-9]+\.[0-9]+$ ]] || old_series=""
+    [[ "${target_series}" =~ ^[0-9]+\.[0-9]+$ ]] || target_series=""
+    if [[ ! "${old_codename}" =~ ^[a-z0-9_-]+$ ]]; then
+        old_codename=""
+        if [ -f /etc/os-release ]; then
+            old_codename=$(awk -F= '$1=="VERSION_CODENAME"{gsub(/"/,"",$2); print $2; exit}' /etc/os-release 2>/dev/null)
+        fi
+        [[ "${old_codename}" =~ ^[a-z0-9_-]+$ ]] || old_codename=""
+    fi
+
+    if [ ! -d "${backup_dir}/etc_mysql" ] || [ ! -s "${backup_dir}/pkg_versions.txt" ]; then
+        _mdb_policy_rcd_disable
+        _mdb_log_err "Thu muc backup thieu thanh phan bat buoc (etc_mysql / pkg_versions.txt): ${backup_dir}"
+        return 1
+    fi
+    if [ "${db_backup}" = "1" ] && [ ! -d "${backup_dir}/mysql_datadir" ]; then
+        _mdb_policy_rcd_disable
+        _mdb_log_err "Thu muc backup thieu thanh phan bat buoc (mysql_datadir): ${backup_dir}"
+        return 1
+    fi
+
+    if [ "${db_backup}" = "0" ] && [ "${datadir_untouched}" != "datadir_untouched" ]; then
+        local cur_pkg_now="" cur_ver_now="" cur_series=""
+        cur_pkg_now=$(dpkg-query -W -f='${Version}\n' mariadb-server 2>/dev/null || true)
+        cur_ver_now="${cur_pkg_now#*:}"
+        cur_ver_now="${cur_ver_now%%+*}"
+        cur_ver_now="${cur_ver_now%%-*}"
+        cur_series=$(printf "%s" "${cur_ver_now}" | awk -F. '{if ($1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/) print $1 "." $2}')
+        if [ -z "${old_series}" ] || [ -z "${target_series}" ] || [ "${old_series}" != "${target_series}" ] \
+            || [ -z "${cur_series}" ] || [ "${cur_series}" != "${old_series}" ]; then
+            _mdb_policy_rcd_disable
+            _mdb_restore_regular_my_cnf "${backup_dir}/etc_mysql/my.cnf" || true
+            _mdb_log_err "KHONG THE tu dong rollback (${cur_series:-unknown} -> ${old_series:-unknown}, backup ${old_series:-unknown}->${target_series:-unknown}) vi ban backup nay khong chua du lieu DB (DB_BACKUP=0)."
+            _mdb_log_err "Khong ha cap binary MariaDB de tranh lam hong /var/lib/mysql da duoc nang cap."
+            printf "  Backup config/metadata : %s\n" "${backup_dir}" >&2
+            printf "  Cau hinh /etc/mysql cu : %s/etc_mysql\n" "${backup_dir}" >&2
+            printf "  HUONG DAN KHOI PHUC    : Hay revert lai Proxmox/VM/VPS snapshot da tao truoc khi nang cap!\n" >&2
+            return 1
+        fi
+    fi
+
+    _mdb_log_warn "=== BAT DAU ROLLBACK MARIADB TU: ${backup_dir} ==="
+    systemctl stop mariadb 2>/dev/null || true
+    _mdb_wait_stopped 20 || true
+
+    # Chan postinst tu dong start mariadb trong khi dang ha cap goi va chua khoi phuc /etc/mysql + datadir
+    _mdb_policy_rcd_enable || { _mdb_log_err "Khong tao duoc /usr/sbin/policy-rc.d khi rollback."; return 1; }
+
+    # 1. Khoi phuc apt sources & keyrings
+    find /etc/apt/sources.list.d -maxdepth 1 \( -type f -o -type l \) -iname '*mariadb*' -delete 2>/dev/null || true
+    if [ -d "${backup_dir}/apt_sources" ] && [ -n "$(ls -A "${backup_dir}/apt_sources" 2>/dev/null)" ]; then
+        cp -a "${backup_dir}/apt_sources/." /etc/apt/sources.list.d/
+    fi
+    if [ -d "${backup_dir}/apt_keyrings" ] && [ -n "$(ls -A "${backup_dir}/apt_keyrings" 2>/dev/null)" ]; then
+        mkdir -p /etc/apt/keyrings
+        cp -a "${backup_dir}/apt_keyrings/." /etc/apt/keyrings/
+    fi
+
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
+    if ! apt-get update -y; then
+        _mdb_policy_rcd_disable
+        _mdb_log_err "apt-get update that bai khi rollback."
+        _mdb_print_manual_recovery "${backup_dir}"
+        return 1
+    fi
+
+    # 2. Cai lai goi cu theo thu tu: (1) exact repo -> (2) local debs -> (3) archive.mariadb.org -> (4) series fallback
+    if [ "${db_backup}" = "0" ] && [ "${datadir_untouched}" = "datadir_untouched" ] \
+        && [ -n "${target_series}" ] && [ "${target_series}" != "${old_series}" ] \
+        && [ -f "/var/lib/mysql/debian-${target_series}.flag" ] && [ ! -L "/var/lib/mysql/debian-${target_series}.flag" ]; then
+        _mdb_log_info "Go bo flag phien ban moi chua su dung: /var/lib/mysql/debian-${target_series}.flag"
+        rm -f "/var/lib/mysql/debian-${target_series}.flag"
+    fi
+    local exact_pkgs=() pkg_names=() line
+    while IFS= read -r line; do
+        [ -z "${line}" ] && continue
+        exact_pkgs+=("${line}")
+        pkg_names+=("${line%%=*}")
+    done < "${backup_dir}/pkg_versions.txt"
+
+    local apt_ok=0
+    _mdb_log_info "[Rollback 1/4] Dang cai dat lai chinh xac cac goi MariaDB cu tu repo..."
+    if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        install -y --allow-downgrades "${exact_pkgs[@]}"; then
+        apt_ok=1
+    fi
+
+    if [ "${apt_ok}" -ne 1 ] && compgen -G "${backup_dir}/debs/mariadb-server_*.deb" >/dev/null 2>&1; then
+        _mdb_log_info "[Rollback 2/4] Thu cai lai tu goi .deb cuc bo trong ${backup_dir}/debs..."
+        local local_debs=("${backup_dir}"/debs/*.deb)
+        if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            install -y --allow-downgrades "${local_debs[@]}"; then
+            apt_ok=1
+        fi
+    fi
+
+    if [ "${apt_ok}" -ne 1 ] && [ -n "${old_version}" ] && [ -n "${old_codename}" ]; then
+        local archive_uri="https://archive.mariadb.org/mariadb-${old_version}/repo/ubuntu"
+        local tmp_archive_src="/etc/apt/sources.list.d/hostvn-mariadb-archive-tmp.sources"
+        if curl -sfIL --max-time 15 "${archive_uri}/dists/${old_codename}/Release" >/dev/null 2>&1 && _mdb_ensure_keyring; then
+            _mdb_log_info "[Rollback 3/4] Thu cai lai dung phien ban ${old_version} tu archive.mariadb.org..."
+            cat > "${tmp_archive_src}" <<EOF
+# Temporary MariaDB archive repository for rollback
+Types: deb
+URIs: ${archive_uri}/
+Suites: ${old_codename}
+Components: main
+Signed-By: /etc/apt/keyrings/mariadb-keyring.pgp
+EOF
+            chmod 644 "${tmp_archive_src}"
+            if apt-get update -y && \
+                DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+                    -o Dpkg::Options::="--force-confdef" \
+                    -o Dpkg::Options::="--force-confold" \
+                    install -y --allow-downgrades "${exact_pkgs[@]}"; then
+                apt_ok=1
+            fi
+            rm -f "${tmp_archive_src}"
+            apt-get update -y >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [ "${apt_ok}" -ne 1 ]; then
+        local cur_pkg_ver server_cand="" v
+        cur_pkg_ver=$(dpkg-query -W -f='${Version}\n' mariadb-server 2>/dev/null || true)
+        if [ -n "${old_series}" ]; then
+            while IFS= read -r v; do
+                [ -z "${v}" ] && continue
+                if [ -n "${old_pkg_ver}" ] && [ "${old_series}" = "${target_series}" ] && dpkg --compare-versions "${v}" gt "${old_pkg_ver}"; then
+                    continue
+                fi
+                if [ -n "${cur_pkg_ver}" ] && [ "${cur_pkg_ver}" != "${old_pkg_ver}" ] && dpkg --compare-versions "${v}" ge "${cur_pkg_ver}"; then
+                    continue
+                fi
+                server_cand="${v}"
+                break
+            done < <(apt-cache madison mariadb-server 2>/dev/null | awk -v s="${old_series}" '$3 ~ ("^([0-9]+:)?" s "\\.") {print $3}')
+        fi
+
+        if [ -z "${server_cand}" ]; then
+            _mdb_log_err "[Rollback 4/4] Khong co ban ha cap hop le cho nhanh ${old_series:-cu} (tranh cai lai phien ban moi/loi ${cur_pkg_ver:-unknown})."
+        else
+            _mdb_log_warn "[Rollback 4/4] CANH BAO: Khong cai lai duoc dung phien ban cu (${old_pkg_ver:-unknown}) tu repo, cache cuc bo va archive.mariadb.org. Thu fallback cuoi cung theo nhanh ${old_series} (${server_cand})..."
+            local fallback_pkgs=() pkg avail_ver
+            for pkg in "${pkg_names[@]}"; do
+                avail_ver=""
+                if apt-cache madison "${pkg}" 2>/dev/null | awk '{print $3}' | grep -Fxq "${server_cand}"; then
+                    avail_ver="${server_cand}"
+                elif [ -n "${old_series}" ]; then
+                    avail_ver=$(apt-cache madison "${pkg}" 2>/dev/null | awk -v s="${old_series}" '$3 ~ ("^([0-9]+:)?" s "\\.") {print $3; exit}')
+                fi
+                if [ -z "${avail_ver}" ]; then
+                    avail_ver=$(apt-cache madison "${pkg}" 2>/dev/null | awk '{print $3; exit}')
+                fi
+                if [ -n "${avail_ver}" ]; then
+                    fallback_pkgs+=("${pkg}=${avail_ver}")
+                else
+                    fallback_pkgs+=("${pkg}")
+                fi
+            done
+
+            if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+                -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                install -y --allow-downgrades "${fallback_pkgs[@]}"; then
+                apt_ok=1
+            fi
+        fi
+    fi
+
+    if [ "${apt_ok}" -ne 1 ]; then
+        _mdb_policy_rcd_disable
+        _mdb_log_err "Ha cap/cai dat lai goi MariaDB bang apt that bai."
+        _mdb_print_manual_recovery "${backup_dir}"
+        return 1
+    fi
+
+    # 3. Van giu policy-rc.d cho den khi khoi phuc xong ca /var/lib/mysql va /etc/mysql
+    systemctl stop mariadb 2>/dev/null || true
+    _mdb_wait_stopped 20 || true
+
+    fail_ts=$(date +%Y%m%d_%H%M%S)
+    fail_etc_dir="/etc/mysql_failed_${fail_ts}"
+
+    if [ "${db_backup}" = "1" ]; then
+        fail_mysql_dir="/var/lib/mysql_failed_${fail_ts}"
+        if [ -d /var/lib/mysql ]; then
+            mv /var/lib/mysql "${fail_mysql_dir}" || { _mdb_policy_rcd_disable; _mdb_print_manual_recovery "${backup_dir}"; return 1; }
+        fi
+        if ! cp -a "${backup_dir}/mysql_datadir" /var/lib/mysql; then
+            _mdb_policy_rcd_disable
+            _mdb_log_err "Khoi phuc /var/lib/mysql that bai."
+            _mdb_print_manual_recovery "${backup_dir}" "${fail_mysql_dir}"
+            return 1
+        fi
+        chown -R mysql:mysql /var/lib/mysql
+    else
+        if [ "${datadir_untouched}" = "datadir_untouched" ]; then
+            _mdb_log_info "Che do Config-only (datadir chua bi mariadbd moi mo): giu nguyen /var/lib/mysql, chi khoi phuc /etc/mysql va goi MariaDB."
+        else
+            _mdb_log_info "Che do Config-only (minor patch ${old_series}): giu nguyen /var/lib/mysql, chi khoi phuc /etc/mysql va goi MariaDB."
+        fi
+    fi
+
+    if [ -d /etc/mysql ]; then
+        mv /etc/mysql "${fail_etc_dir}" || true
+    fi
+    [ -L /etc/mysql/my.cnf ] && rm -f /etc/mysql/my.cnf
+    if ! cp -a "${backup_dir}/etc_mysql" /etc/mysql; then
+        _mdb_policy_rcd_disable
+        _mdb_log_err "Khoi phuc /etc/mysql that bai."
+        _mdb_print_manual_recovery "${backup_dir}" "${fail_mysql_dir}"
+        return 1
+    fi
+    _mdb_restore_regular_my_cnf "${backup_dir}/etc_mysql/my.cnf" || true
+
+    # 4. Kiem tra cau hinh, go policy-rc.d va khoi dong lai
+    if ! _mdb_validate_config; then
+        _mdb_policy_rcd_disable
+        _mdb_log_err "Kiem tra cau hinh MariaDB sau rollback that bai."
+        _mdb_print_manual_recovery "${backup_dir}" "${fail_mysql_dir}"
+        return 1
+    fi
+
+    mkdir -p /run/mysqld
+    chown -R mysql:mysql /run/mysqld
+    chmod 755 /run/mysqld
+
+    _mdb_policy_rcd_disable
+
+    if ! systemctl start mariadb || ! _mdb_wait_ready 30; then
+        _mdb_log_err "Khoi dong MariaDB sau rollback that bai."
+        _mdb_print_manual_recovery "${backup_dir}" "${fail_mysql_dir}"
+        return 1
+    fi
+
+    _mdb_auth_init || { _mdb_print_manual_recovery "${backup_dir}" "${fail_mysql_dir}"; return 1; }
+    local check_one restored_ver actual_pkg_ver
+    check_one=$(_mdb_exec -Nse "SELECT 1;" 2>/dev/null || true)
+    restored_ver=$(_mdb_exec -Nse "SELECT VERSION();" 2>/dev/null || true)
+    actual_pkg_ver=$(dpkg-query -W -f='${Version}\n' mariadb-server 2>/dev/null || true)
+    if ! systemctl is-active --quiet mariadb || [ "${check_one}" != "1" ]; then
+        _mdb_log_err "Xac minh SELECT 1; sau rollback that bai."
+        _mdb_print_manual_recovery "${backup_dir}" "${fail_mysql_dir}"
+        return 1
+    fi
+
+    if [ -n "${old_pkg_ver}" ] && [ "${actual_pkg_ver}" != "${old_pkg_ver}" ]; then
+        _mdb_log_warn "CANH BAO: MariaDB da khoi dong lai (${restored_ver}), NHUNG phien ban goi hien tai (${actual_pkg_ver:-unknown}) KHAC phien ban truoc nang cap (${old_pkg_ver})."
+        if [ -f "${backup_dir}/all_databases.sql.gz" ]; then
+            _mdb_log_warn "Vui long kiem tra ky du lieu hoac khoi phuc thu cong tu: ${backup_dir}/all_databases.sql.gz"
+        else
+            _mdb_log_warn "Vui long kiem tra ky du lieu hoac revert Proxmox/VM snapshot neu can."
+        fi
+    else
+        _mdb_log_info "Rollback MariaDB THANH CONG! Phien ban hien tai: ${restored_ver} (${actual_pkg_ver})"
+    fi
+    [ -n "${fail_mysql_dir}" ] && _mdb_log_info "Thu muc loi da duoc giu lai tai: ${fail_mysql_dir}"
+    _mdb_log_info "Ban backup van duoc giu tai: ${backup_dir}"
+    return 0
+}
+
+_mdb_write_repo() {
+    _mdb_ensure_keyring || return 1
+
+    find /etc/apt/sources.list.d -maxdepth 1 \( -type f -o -type l \) -iname '*mariadb*' -delete 2>/dev/null || true
+    cat > /etc/apt/sources.list.d/mariadb.sources <<EOF
+# MariaDB ${MDB_TARGET_SERIES} repository
+X-Repolib-Name: MariaDB
+Types: deb
+URIs: https://deb.mariadb.org/${MDB_TARGET_SERIES}/ubuntu
+Suites: ${MDB_CODENAME}
+Components: main main/debug
+Signed-By: /etc/apt/keyrings/mariadb-keyring.pgp
+EOF
+    chmod 644 /etc/apt/sources.list.d/mariadb.sources
+    return 0
+}
+
+_mdb_do_upgrade() {
+    if [ "${MDB_REPO_MATCHES}" -eq 1 ] && [ "${MDB_OLD_PKG_VER}" = "${MDB_CANDIDATE_VER}" ]; then
+        _mdb_log_info "MariaDB da o phien ban moi nhat (${MDB_OLD_VERSION} / ${MDB_OLD_PKG_VER}). Khong can nang cap."
+        return 0
+    fi
+
+    _mdb_backup || return 1
+
+    # Cap nhat repo & apt-get update + simulation truoc khi cai
+    _mdb_log_info "Dang cau hinh repo MariaDB ${MDB_TARGET_SERIES} (${MDB_CODENAME})..."
+    if ! _mdb_write_repo || ! apt-get update -y || ! apt-get -s install "${MDB_UPGRADE_PKGS[@]}" >/dev/null 2>&1; then
+        if [ "${MDB_NO_DB_BACKUP:-0}" -eq 1 ]; then
+            _mdb_log_err "Cap nhat repo hoac mo phong apt sau khi doi repo that bai. Dang khoi phuc apt sources (MariaDB chua bi thay doi)..."
+            find /etc/apt/sources.list.d -maxdepth 1 \( -type f -o -type l \) -iname '*mariadb*' -delete 2>/dev/null || true
+            if [ -d "${MDB_BACKUP_DIR}/apt_sources" ] && [ -n "$(ls -A "${MDB_BACKUP_DIR}/apt_sources" 2>/dev/null)" ]; then
+                cp -a "${MDB_BACKUP_DIR}/apt_sources/." /etc/apt/sources.list.d/
+            fi
+            apt-get update -y >/dev/null 2>&1 || true
+            return 1
+        fi
+        _mdb_log_err "Cap nhat repo hoac mo phong apt sau khi doi repo that bai. Dang tu dong rollback..."
+        _rollback_mariadb "${MDB_BACKUP_DIR}"
+        return 1
+    fi
+
+    if [ "${MDB_NO_DB_BACKUP:-0}" -eq 1 ]; then
+        _mdb_log_info "Dang dung sach MariaDB truoc khi cai dat goi moi..."
+        if ! _mdb_exec -e "SET GLOBAL innodb_fast_shutdown = 0;" || ! systemctl stop mariadb || ! _mdb_wait_stopped 60; then
+            _mdb_log_err "Khong dung sach duoc MariaDB truoc khi nang cap. Dang khoi phuc apt sources va huy nang cap..."
+            find /etc/apt/sources.list.d -maxdepth 1 \( -type f -o -type l \) -iname '*mariadb*' -delete 2>/dev/null || true
+            if [ -d "${MDB_BACKUP_DIR}/apt_sources" ] && [ -n "$(ls -A "${MDB_BACKUP_DIR}/apt_sources" 2>/dev/null)" ]; then
+                cp -a "${MDB_BACKUP_DIR}/apt_sources/." /etc/apt/sources.list.d/
+            fi
+            apt-get update -y >/dev/null 2>&1 || true
+            systemctl start mariadb 2>/dev/null || true
+            return 1
+        fi
+    fi
+
+    # Chan postinst tu dong start mariadb truoc khi kip khoi phuc /etc/mysql/my.cnf cua HostVN
+    if ! _mdb_policy_rcd_enable; then
+        _mdb_log_err "Khong tao duoc /usr/sbin/policy-rc.d truoc khi nang cap. Dang khoi phuc repo va khoi dong lai MariaDB..."
+        find /etc/apt/sources.list.d -maxdepth 1 \( -type f -o -type l \) -iname '*mariadb*' -delete 2>/dev/null || true
+        if [ -d "${MDB_BACKUP_DIR}/apt_sources" ] && [ -n "$(ls -A "${MDB_BACKUP_DIR}/apt_sources" 2>/dev/null)" ]; then
+            cp -a "${MDB_BACKUP_DIR}/apt_sources/." /etc/apt/sources.list.d/
+        fi
+        apt-get update -y >/dev/null 2>&1 || true
+        systemctl start mariadb 2>/dev/null || true
+        return 1
+    fi
+
+    _mdb_log_info "Dang nang cap goi: ${MDB_UPGRADE_PKGS[*]} (non-interactive, chan postinst auto-start)..."
+    if ! DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        install -y "${MDB_UPGRADE_PKGS[@]}"; then
+        _mdb_log_err "Cai dat goi MariaDB that bai. Dang tu dong rollback..."
+        _rollback_mariadb "${MDB_BACKUP_DIR}" datadir_untouched
+        return 1
+    fi
+
+    # mariadb-common co the thay file thuong /etc/mysql/my.cnf bang symlink -> mariadb.cnf (mat innodb_data_file_path)
+    if ! _mdb_restore_regular_my_cnf "${MDB_BACKUP_DIR}/etc_mysql/my.cnf"; then
+        _mdb_policy_rcd_disable
+        _mdb_log_err "Khoi phuc /etc/mysql/my.cnf sau apt that bai. Dang tu dong rollback..."
+        _rollback_mariadb "${MDB_BACKUP_DIR}" datadir_untouched
+        return 1
+    fi
+
+    _mdb_ensure_container_aio
+
+    _mdb_log_info "Dang kiem tra cau hinh MariaDB truoc khi khoi dong..."
+    if ! _mdb_validate_config; then
+        _mdb_policy_rcd_disable
+        _mdb_log_err "Cau hinh MariaDB khong hop le sau nang cap. Dang tu dong rollback..."
+        _rollback_mariadb "${MDB_BACKUP_DIR}" datadir_untouched
+        return 1
+    fi
+
+    mkdir -p /run/mysqld
+    chown -R mysql:mysql /run/mysqld
+    chmod 755 /run/mysqld
+
+    _mdb_policy_rcd_disable
+
+    _mdb_log_info "Dang khoi dong MariaDB va cho san sang..."
+    if ! systemctl restart mariadb || ! _mdb_wait_ready 30; then
+        _mdb_log_err "MariaDB khong khoi dong duoc sau nang cap. Dang tu dong rollback..."
+        _rollback_mariadb "${MDB_BACKUP_DIR}"
+        return 1
+    fi
+
+    if ! _mdb_auth_init; then
+        _mdb_log_err "Khong ket noi duoc MariaDB sau nang cap. Dang tu dong rollback..."
+        _rollback_mariadb "${MDB_BACKUP_DIR}"
+        return 1
+    fi
+
+    local upg_bin
+    upg_bin=$(_mdb_upgrade_bin)
+    if [ -z "${upg_bin}" ]; then
+        _mdb_log_err "Khong tim thay mariadb-upgrade sau nang cap. Dang tu dong rollback..."
+        _rollback_mariadb "${MDB_BACKUP_DIR}"
+        return 1
+    fi
+
+    _mdb_log_info "Dang chay ${upg_bin}..."
+    local upg_rc=0
+    if [ -n "${MDB_AUTH_FILE:-}" ] && [ -f "${MDB_AUTH_FILE}" ]; then
+        "${upg_bin}" --defaults-extra-file="${MDB_AUTH_FILE}" || upg_rc=$?
+    else
+        "${upg_bin}" || upg_rc=$?
+    fi
+    if [ "${upg_rc}" -ne 0 ]; then
+        _mdb_log_err "${upg_bin} tra ve ma loi ${upg_rc}. Dang tu dong rollback..."
+        _rollback_mariadb "${MDB_BACKUP_DIR}"
+        return 1
+    fi
+
+    local new_ver
+    new_ver=$(_mdb_exec -Nse "SELECT VERSION();" 2>/dev/null || true)
+    if ! systemctl is-active --quiet mariadb || [ -z "${new_ver}" ]; then
+        _mdb_log_err "Xac minh sau nang cap that bai (mariadb khong active hoac SELECT VERSION() rong). Dang tu dong rollback..."
+        _rollback_mariadb "${MDB_BACKUP_DIR}"
+        return 1
+    fi
+
+    if ! _mdb_ensure_compat_wrappers; then
+        _mdb_log_warn "Mot so lenh tuong thich khong day du, vui long kiem tra lai /usr/bin va /usr/local/bin."
+    fi
+
+    printf "\n%s=== NANG CAP MARIADB THANH CONG ===%s\n" "${GREEN}" "${NC}"
+    printf "  Phien ban : %s -> %s\n" "${MDB_OLD_VERSION}" "${new_ver}"
+    printf "  Trang thai: active (mariadb.service)\n"
+    if [ "${MDB_NO_DB_BACKUP:-0}" -eq 1 ]; then
+        printf "  Backup    : %s (Config/metadata only - khong backup DB)\n\n" "${MDB_BACKUP_DIR}"
+    else
+        printf "  Backup    : %s (duoc giu lai den khi ban tu xoa sau khi kiem tra website)\n\n" "${MDB_BACKUP_DIR}"
+    fi
+    return 0
+}
+
+_mdb_interactive_rollback() {
+    local backups=() d ver ts db_bkp bkp_label choice confirm
+    while IFS= read -r d; do
+        [ -n "${d}" ] && backups+=("${d}")
+    done < <(find /var/hostvn -maxdepth 1 -type d -name 'mariadb_backup_*' 2>/dev/null | sort -r)
+
+    if [ "${#backups[@]}" -eq 0 ]; then
+        _mdb_log_warn "Khong tim thay ban backup MariaDB nao trong /var/hostvn/mariadb_backup_*"
+        return 0
+    fi
+
+    printf "%s=== Danh sach ban backup MariaDB ===%s\n" "${GREEN}" "${NC}"
+    local i=1
+    for d in "${backups[@]}"; do
+        ver=$(awk -F= '$1=="OLD_VERSION"{print $2; exit}' "${d}/meta.env" 2>/dev/null)
+        ts=$(awk -F= '$1=="BACKUP_TS"{print $2; exit}' "${d}/meta.env" 2>/dev/null)
+        db_bkp=$(awk -F= '$1=="DB_BACKUP"{print $2; exit}' "${d}/meta.env" 2>/dev/null)
+        if [ "${db_bkp}" = "0" ] || { [ -z "${db_bkp}" ] && [ ! -d "${d}/mysql_datadir" ]; }; then
+            bkp_label="[Config-only]"
+        else
+            bkp_label="[Full DB]"
+        fi
+        printf "  %d. %s %s (MariaDB %s, %s)\n" "${i}" "${d}" "${bkp_label}" "${ver:-unknown}" "${ts:-$(basename "${d}")}"
+        i=$((i + 1))
+    done
+    printf "  0. Huy\n"
+
+    read -r -p "Chon ban backup can rollback [0-${#backups[@]}]: " choice || return 0
+    if [ "${choice}" = "0" ] || [ -z "${choice}" ]; then
+        return 0
+    fi
+    if [[ ! "${choice}" =~ ^[0-9]+$ ]] || [ "${choice}" -lt 1 ] || [ "${choice}" -gt "${#backups[@]}" ]; then
+        _mdb_log_err "${WRONG_OPTION}"
+        return 1
+    fi
+
+    local selected="${backups[$((choice - 1))]}"
+    read -r -p "Xac nhan ROLLBACK MariaDB ve ${selected}? (y/n): " confirm || return 0
+    if [[ ! "${confirm}" =~ ^[yY]$ ]]; then
+        _mdb_log_info "Da huy rollback."
+        return 0
+    fi
+
+    _rollback_mariadb "${selected}"
+}
+
+_mdb_usage() {
+    cat <<EOF
+Su dung: upgrade_mariadb [OPTIONS]
+  --dry-run              Chi kiem tra pre-flight va mo phong apt (khong thay doi he thong)
+  --yes, -y              Bo qua xac nhan tuong tac (hoac dat HOSTVN_MARIADB_AUTO=1)
+  --no-db-backup         Bo qua SQL dump va copy datadir (hoac dat HOSTVN_MARIADB_NO_DB_BACKUP=1)
+  --rollback <dir>       Rollback thu cong tu thu muc /var/hostvn/mariadb_backup_<timestamp>
+  --target <X.Y>         Chi dinh nhanh MariaDB muc tieu (mac dinh lay tu file version)
+  -h, --help             Hien thi tro giup
+EOF
+}
+
+_mdb_main() {
+    local mode="" auto_yes=0 rollback_dir="" confirm=""
+    MDB_TARGET_OVERRIDE=""
+    MDB_NO_DB_BACKUP=0
+    [ "${HOSTVN_MARIADB_AUTO:-0}" = "1" ] && auto_yes=1
+    [ "${HOSTVN_MARIADB_NO_DB_BACKUP:-0}" = "1" ] && MDB_NO_DB_BACKUP=1
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+        --dry-run)
+            mode="dry-run"
+            ;;
+        --yes|-y)
+            auto_yes=1
+            [ -z "${mode}" ] && mode="upgrade"
+            ;;
+        --no-db-backup)
+            MDB_NO_DB_BACKUP=1
+            ;;
+        --rollback)
+            shift
+            if [ -z "${1:-}" ]; then
+                _mdb_log_err "Thieu tham so thu muc backup cho --rollback."
+                return 1
+            fi
+            mode="rollback"
+            rollback_dir="$1"
+            ;;
+        --target)
+            shift
+            if [ -z "${1:-}" ]; then
+                _mdb_log_err "Thieu tham so phien ban cho --target."
+                return 1
+            fi
+            MDB_TARGET_OVERRIDE="$1"
+            ;;
+        -h|--help)
+            _mdb_usage
+            return 0
+            ;;
+        *)
+            _mdb_log_err "Tham so khong hop le: $1"
+            _mdb_usage
+            return 1
+            ;;
+        esac
+        shift
+    done
+
+    if [ "$(id -u)" -ne 0 ]; then
+        _mdb_log_err "Script phai chay voi quyen root."
+        return 1
+    fi
+
+    mkdir -p /var/lock
+    exec 8>"${MDB_LOCK_FILE}"
+    if ! flock -n 8; then
+        _mdb_log_err "Dang co tien trinh nang cap/rollback MariaDB khac chay (${MDB_LOCK_FILE})."
+        exec 8>&- 2>/dev/null || true
+        return 1
+    fi
+    MDB_LOCK_HELD=1
+
+    # Che do CLI truc tiep
+    if [ "${mode}" = "dry-run" ]; then
+        _mdb_preflight
+        return $?
+    elif [ "${mode}" = "rollback" ]; then
+        if [ "${auto_yes}" -ne 1 ]; then
+            read -r -p "Xac nhan ROLLBACK MariaDB ve ${rollback_dir}? (y/n): " confirm || return 0
+            [[ "${confirm}" =~ ^[yY]$ ]] || { _mdb_log_info "Da huy rollback."; return 0; }
+        fi
+        _rollback_mariadb "${rollback_dir}"
+        return $?
+    elif [ "${mode}" = "upgrade" ] || [ "${auto_yes}" -eq 1 ]; then
+        _mdb_preflight || return 1
+        _mdb_do_upgrade
+        return $?
+    fi
+
+    # Che do menu tuong tac
+    local menu_choice=""
+    while true; do
+        MDB_NO_DB_BACKUP=0
+        confirm=""
+        printf "%s========================================%s\n" "${GREEN}" "${NC}"
+        printf "%s    Upgrade / Rollback MariaDB (Safe)   %s\n" "${GREEN}" "${NC}"
+        printf "%s========================================%s\n" "${GREEN}" "${NC}"
+        printf "%s1. Nang cap MariaDB (Co backup DB 2 lop + Auto-rollback) [Khuyen dung]%s\n" "${GREEN}" "${NC}"
+        printf "%s2. Nang cap MariaDB (KHONG backup DB - Chi dung khi da co Proxmox/VM snapshot)%s\n" "${GREEN}" "${NC}"
+        printf "%s3. Kiem tra truoc khi nang cap (Dry-run)%s\n" "${GREEN}" "${NC}"
+        printf "%s4. Rollback MariaDB tu ban backup%s\n" "${GREEN}" "${NC}"
+        printf "%s0. Quay lai menu Database%s\n" "${GREEN}" "${NC}"
+        printf "%s========================================%s\n" "${GREEN}" "${NC}"
+        read -r -p " ${SELECT_OPTION} " menu_choice || return 0
+
+        case "${menu_choice}" in
+        "")
+            continue
+            ;;
+        0)
+            clear
+            return 0
+            ;;
+        1)
+            MDB_NO_DB_BACKUP=0
+            if _mdb_preflight; then
+                if [ "${MDB_REPO_MATCHES}" -eq 1 ] && [ "${MDB_OLD_PKG_VER}" = "${MDB_CANDIDATE_VER}" ]; then
+                    _mdb_log_info "MariaDB da o phien ban moi nhat (${MDB_OLD_VERSION} / ${MDB_OLD_PKG_VER})."
+                else
+                    read -r -p "Xac nhan tien hanh backup va nang cap MariaDB? (y/n) [0 = Huy]: " confirm || return 0
+                    if [[ "${confirm}" =~ ^[yY]$ ]]; then
+                        _mdb_do_upgrade || true
+                    else
+                        _mdb_log_info "Da huy nang cap."
+                    fi
+                fi
+            fi
+            echo
+            ;;
+        2)
+            MDB_NO_DB_BACKUP=1
+            if _mdb_preflight; then
+                if [ "${MDB_REPO_MATCHES}" -eq 1 ] && [ "${MDB_OLD_PKG_VER}" = "${MDB_CANDIDATE_VER}" ]; then
+                    _mdb_log_info "MariaDB da o phien ban moi nhat (${MDB_OLD_VERSION} / ${MDB_OLD_PKG_VER})."
+                else
+                    printf "%s[CANH BAO] Che do KHONG backup database (--no-db-backup):%s\n" "${RED}" "${NC}"
+                    printf "  - Script chi sao luu /etc/mysql, apt sources va metadata goi (khong dump SQL, khong copy /var/lib/mysql).\n"
+                    if [ "${MDB_OLD_SERIES}" != "${MDB_TARGET_SERIES}" ]; then
+                        printf "%s  - NANG CAP MAJOR (%s -> %s): KHONG THE tu dong rollback /var/lib/mysql neu xay ra loi!%s\n" "${RED}" "${MDB_OLD_SERIES}" "${MDB_TARGET_SERIES}" "${NC}"
+                        printf "%s  - Ban BAT BUOC phai da co snapshot Proxmox/VM/VPS truoc khi tiep tuc de revert khi can.%s\n" "${RED}" "${NC}"
+                    else
+                        printf "  - Hay dam bao ban da co snapshot Proxmox/VM/VPS truoc khi tiep tuc.\n"
+                    fi
+                    read -r -p "Nhap chinh xac 'YES' de xac nhan nang cap KHONG backup DB [0 = Huy]: " confirm || return 0
+                    if [ "${confirm}" = "YES" ]; then
+                        _mdb_do_upgrade || true
+                    else
+                        _mdb_log_info "Da huy nang cap."
+                    fi
+                fi
+            fi
+            echo
+            ;;
+        3)
+            _mdb_preflight || true
+            echo
+            ;;
+        4)
+            _mdb_interactive_rollback || true
+            echo
+            ;;
+        *)
+            printf "%s\n" "${RED}${WRONG_OPTION}${NC}"
+            echo
+            ;;
+        esac
+    done
+}
+
+if [ "${MARIADB_UPG_SOURCED}" -eq 0 ]; then
+    trap _mdb_cleanup EXIT
+    _mdb_main "$@"
+    exit $?
+else
+    trap _mdb_cleanup EXIT
+    _mdb_main
+    _mdb_cleanup
+    trap - EXIT
+fi

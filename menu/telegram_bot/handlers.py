@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 from pathlib import Path
 
 from telegram import Update
@@ -23,6 +24,10 @@ from permissions import (can_write, get_user_features, has_feature,
                          is_actor_allowed, is_allowed)
 
 HTML = ParseMode.HTML
+
+# Per-chat lock: chi xu ly 1 callback tai 1 thoi diem cho moi chat.
+# Tranh 2 handler chay song song va cung edit 1 message gay xung dot.
+_cb_locks: defaultdict = defaultdict(asyncio.Lock)
 E = C.E
 title = texts.title
 pre = texts.pre
@@ -94,13 +99,13 @@ async def _progress_op(update, edit_existing, loading_title, work, render, est=5
     """Hien thanh tien trinh khi chay 'work' (awaitable) roi hien ket qua.
 
     render(result) -> (text, keyboard).
+    Khi result co cache (< 0.3s), animation tu dong bi huy truoc khi gui frame dau.
     """
     editor = await _make_editor(update, edit_existing)
     result = await progress.run(editor, loading_title, work, est=est, stages=stages)
     text, kb = render(result)
     await editor(text, kb)
     return result
-
 
 # --------------------------------------------------------------------------- #
 # --------------------------------------------------------------------------- #
@@ -354,18 +359,33 @@ GROUP_SCREENS = {
 FEATURE_LABEL = {k: lbl for row in menus.MAIN_MENU for k, lbl in row}
 
 
+# Man hinh NHANH (khong goi shell, chi text + keyboard) -> hien truc tiep, KHONG progress bar
+FAST_SCREENS = {
+    C.F_DOMAIN, C.F_DB, C.F_WP, C.F_SSL, C.F_BACKUP,
+    C.F_PERM, C.F_VPS, C.F_TOOL, C.F_ACC, C.F_CRON,
+    "wpadv", "wpplug",
+}
+
+
 async def open_group(update: Update, context: ContextTypes.DEFAULT_TYPE, feature: str, edit: bool) -> None:
     builder = GROUP_SCREENS.get(feature)
     if builder is None:
         return await show_menu(update, context)
-    label = FEATURE_LABEL.get(feature, "")
-    await _progress_op(
-        update, edit,
-        f"⏳ <b>Đang tải</b> {texts.esc(label)}…",
-        asyncio.to_thread(builder),
-        lambda r: r,          # builder da tra (text, keyboard)
-        est=4.0,
-    )
+
+    if feature in FAST_SCREENS:
+        # Fast path: goi builder truc tiep (khong subprocess), hien 1 API call duy nhat
+        text, kb = builder()
+        await _show(update, text, kb, edit)
+    else:
+        # Slow path: giu progress bar cho man hinh can goi shell (services_status, nginx -t, ...)
+        label = FEATURE_LABEL.get(feature, "")
+        await _progress_op(
+            update, edit,
+            f"⏳ <b>Đang tải</b> {texts.esc(label)}…",
+            asyncio.to_thread(builder),
+            lambda r: r,
+            est=3.0,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -373,20 +393,25 @@ async def open_group(update: Update, context: ContextTypes.DEFAULT_TYPE, feature
 # --------------------------------------------------------------------------- #
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    # Tra loi Telegram ngay de xoa vong quay loading tren nut
     await query.answer()
     chat = _gate(update)
     if chat is None:
         return
 
-    parts = (query.data or "").split("|")
-    domain = parts[0] if parts else ""
-    action = parts[1] if len(parts) > 1 else ""
-    params = parts[2:]
+    # Serialize per-chat: chi 1 callback duoc xu ly tai 1 thoi diem
+    # Neu nguoi dung bam lien tuc, cac yeu cau xep hang cho nhau thay vi
+    # chay song song va xung dot khi cung edit 1 message.
+    async with _cb_locks[chat]:
+        parts = (query.data or "").split("|")
+        domain = parts[0] if parts else ""
+        action = parts[1] if len(parts) > 1 else ""
+        params = parts[2:]
 
-    route = CALLBACK_ROUTES.get(domain)
-    if route is None:
-        return await query.edit_message_text("⚠️ Lựa chọn không hợp lệ.", parse_mode=HTML)
-    await route(update, context, action, params)
+        route = CALLBACK_ROUTES.get(domain)
+        if route is None:
+            return await query.edit_message_text("⚠️ Lựa chọn không hợp lệ.", parse_mode=HTML)
+        await route(update, context, action, params)
 
 
 async def cb_nav(update, context, action, params):
@@ -422,9 +447,9 @@ async def cb_svc(update, context, service, params):
                        asyncio.to_thread(hostvn.svc_status, service), render, est=3.0)
 
 
-def _svc_act_then_status(act: str, service: str) -> str:
-    hostvn.svc(act, service)
-    return hostvn.svc_status(service)
+def _svc_act_then_status(act: str, service: str) -> tuple[bool, str, str]:
+    rc, out = hostvn.svc(act, service)
+    return rc == 0, out, hostvn.svc_status(service)
 
 
 async def cb_do(update, context, service, params):
@@ -434,8 +459,13 @@ async def cb_do(update, context, service, params):
         return await q.edit_message_text(texts.NOTIFY_ONLY, parse_mode=HTML,
                                          reply_markup=menus.back_only("m|svc"))
 
-    def render(state):
+    def render(res):
+        ok, err_out, state = res
         ic = E["on"] if state == "active" else E["off"]
+        if not ok:
+            return (title(E["warn"], f"{act} {service} thất bại",
+                          pre(err_out) + f"\nTrạng thái hiện tại: <b>{texts.esc(state)}</b> {ic}"),
+                    menus.service_one_menu(service, True))
         return (title(E["confirm"], f"{act} {service}",
                       f"Trạng thái: <b>{texts.esc(state)}</b> {ic}"),
                 menus.service_one_menu(service, True))
@@ -917,12 +947,17 @@ def _run_action(action: str, chat: int):
                       "Sau khi kết nối xong, remote sẽ hiện ở <b>☁️ Remote đã kết nối</b>."), "m|backup")
     # write:
     if action == "cache_clear":
-        return title(E["cache"], "Xoá cache", hostvn.clear_fastcgi()), "m|cache"
+        ok, msg = hostvn.clear_fastcgi()
+        return title(E["cache"] if ok else E["warn"],
+                     "Xoá cache" if ok else "Xoá cache thất bại",
+                     texts.esc(msg) if ok else pre(msg)), "m|cache"
     if action == "opcache_clear":
         return title(E["cache"], "OPcache", hostvn.clear_opcache()), "m|cache"
     if action == "php_restart":
         pv = hostvn.php_version()
-        hostvn.svc("restart", f"php{pv}-fpm")
+        rc, out = hostvn.svc("restart", f"php{pv}-fpm")
+        if rc != 0:
+            return title(E["warn"], "PHP-FPM", pre(out)), "m|php"
         return title(E["php"], "PHP-FPM", f"Đã restart php{pv}-fpm."), "m|php"
     return title(E["warn"], "Chưa hỗ trợ", ""), C.CB_HOME
 
@@ -1292,7 +1327,8 @@ async def cb_wp(update, context, key, params):
     return await _progress_op(
         update, True, f"{E['wp']} <b>{texts.esc(lbl)}</b> — {texts.esc(domain)}…",
         asyncio.to_thread(hostvn.wp_run, ctl, seq, 300),
-        lambda msg: (title(E["confirm"], lbl, pre(msg)), menus.back_only("m|wp")),
+        lambda r: (title(E["confirm"] if r[0] else E["warn"], lbl, pre(r[1])),
+                   menus.back_only("m|wp")),
         est=30.0, stages=[(60, f"{E['refresh']} <b>Đang áp dụng cấu hình</b>…")])
 
 
@@ -1317,6 +1353,33 @@ async def cb_pp(update, context, action, params):
     chat = _actor(update)
     if not has_feature(chat, C.F_PHP) and not has_feature(chat, C.F_LEMP):
         return await q.edit_message_text(texts.DENY, parse_mode=HTML)
+
+    if action == "upd":
+        if params:
+            if not can_write(chat):
+                return await q.edit_message_text(texts.NOTIFY_ONLY, parse_mode=HTML,
+                                                 reply_markup=menus.back_only("m|php"))
+            ver = params[0]
+            return await _progress_op(
+                update, True,
+                f"{E['upd']} <b>Đang cập nhật PHP {texts.esc(ver)}</b>…",
+                asyncio.to_thread(hostvn.php_update_one, ver),
+                lambda res: (title(E["confirm"], f"Update PHP {ver}", pre(res)),
+                             menus.back_only("m|php")),
+                est=45.0,
+                stages=[(50, f"📦 <b>Đang cài bản vá mới cho PHP {texts.esc(ver)}…</b>")])
+        return await _progress_op(
+            update, True, "⏳ <b>Đang kiểm tra phiên bản PHP…</b>",
+            asyncio.to_thread(hostvn.php_installed_versions),
+            lambda vers: (
+                title(E["php"], "Update PHP (cùng nhánh)",
+                      "Chọn phiên bản PHP muốn cập nhật bản vá:"),
+                menus.rows_menu(
+                    [[(f"{E['upd']} PHP {v} (hiện tại: {full})", f"pp|upd|{v}")]
+                     for v, full in vers],
+                    back="m|php")),
+            est=4.0)
+
     if action not in _PHP_TOGGLES:
         return
     ctl, label, needle = _PHP_TOGGLES[action]
@@ -1372,12 +1435,17 @@ def _site_logs() -> str:
     return "\n\n".join(out) or "(không website nào có error log)"
 
 
-def _clear_logs() -> str:
+def _clear_logs() -> tuple[bool, str]:
     hostvn.sh("rm -f /var/log/nginx/*.log /var/log/php-fpm/*.log /var/log/mysql/*.log "
-              "/home/*/*/logs/*.log 2>/dev/null; echo done", 60, merge=True)
+              "/home/*/*/logs/*.log 2>/dev/null", 60, merge=True)
+    failed = []
     for s_ in ("nginx", "mariadb"):
-        hostvn.svc("reload", s_)
-    return "Đã xoá error log của Nginx, PHP, MariaDB và các website."
+        rc, out = hostvn.svc("reload", s_)
+        if rc != 0:
+            failed.append(f"{s_}: {out or f'exit {rc}'}")
+    if failed:
+        return False, "Đã xoá file log, nhưng reload dịch vụ lỗi:\n" + "\n".join(failed)
+    return True, "Đã xoá error log của Nginx, PHP, MariaDB và các website."
 
 
 async def cb_lg(update, context, action, params):
@@ -1425,8 +1493,10 @@ async def cb_cc(update, context, action, params):
         return await _progress_op(
             update, True, f"{E['refresh']} <b>Đang {act} {texts.esc(arg)}</b>…",
             asyncio.to_thread(_svc_act_then_status, act, arg),
-            lambda st: (title(E["confirm"], arg, f"Trạng thái: <b>{texts.esc(st)}</b>"),
-                        menus.back_only("m|cache")),
+            lambda r: ((title(E["confirm"], arg, f"Trạng thái: <b>{texts.esc(r[2])}</b>") if r[0]
+                        else title(E["warn"], f"{act} {arg} thất bại",
+                                   pre(r[1]) + f"\nTrạng thái hiện tại: <b>{texts.esc(r[2])}</b>")),
+                       menus.back_only("m|cache")),
             est=8.0)
 
     if action in ("install", "uninstall"):        # apt: nang, hoi xac nhan truoc
@@ -1444,8 +1514,10 @@ async def cb_cc(update, context, action, params):
             update, True, f"{E['php']} <b>Đang {'bật' if on else 'tắt'} OPcache</b>…",
             asyncio.to_thread(hostvn.run_ctl, "1" if on else "2",
                               "/var/hostvn/menu/controller/cache/opcache/enable_disable", 120),
-            lambda out: (title(E["php"], "OPcache",
-                               pre(hostvn._ctl_reason(out, "Đã gửi yêu cầu."))),
+            lambda out: ((title(E["warn"], "OPcache thất bại", pre(hostvn._nginx_ctl_error(out)))
+                          if hostvn._nginx_ctl_error(out)
+                          else title(E["php"], "OPcache",
+                                     pre(hostvn._ctl_reason(out, "Đã gửi yêu cầu.")))),
                          menus.back_only("m|cache")),
             est=15.0)
 
@@ -1687,9 +1759,10 @@ async def cb_yes(update, context, what, params):
         return await _progress_op(
             update, True, f"{E['refresh']} <b>Đang restart toàn bộ dịch vụ</b>…",
             asyncio.to_thread(hostvn.restart_stack),
-            lambda msg: (title(E["confirm"], "Hoàn tất",
-                               f"<code>{progress.bar(100)}</code>\n{msg}"),
-                         menus.back_only("m|vps")),
+            lambda r: ((title(E["confirm"], "Hoàn tất",
+                              f"<code>{progress.bar(100)}</code>\n{texts.esc(r[1])}") if r[0]
+                        else title(E["warn"], "Restart thất bại", pre(r[1]))),
+                       menus.back_only("m|vps")),
             est=12.0,
             stages=[(30, f"{E['db']} <b>Đang restart MariaDB</b>…"),
                     (60, f"{E['php']} <b>Đang restart PHP-FPM</b>…"),
@@ -1726,7 +1799,8 @@ async def cb_yes(update, context, what, params):
         return await _progress_op(
             update, True, f"{E['wp']} <b>{texts.esc(lbl)}</b> — {texts.esc(param)}…",
             asyncio.to_thread(hostvn.wp_run, ctl, str(idx), 600),
-            lambda msg: (title(E["confirm"], lbl, pre(msg)), menus.back_only("m|wp")),
+            lambda r: (title(E["confirm"] if r[0] else E["warn"], lbl, pre(r[1])),
+                       menus.back_only("m|wp")),
             est=60.0, stages=[(50, f"{E['refresh']} <b>Đang xử lý</b>…")])
     if what == "permone":
         return await _progress_op(
@@ -1765,8 +1839,10 @@ async def cb_yes(update, context, what, params):
             update, True, f"{E['refresh']} <b>Đang cập nhật</b> {texts.esc(param)}…",
             asyncio.to_thread(hostvn.run_ctl, "",
                               f"/var/hostvn/menu/controller/admin/{ctl}", 600),
-            lambda out: (title(E["confirm"], param,
-                               pre(hostvn._ctl_reason(out, "Đã cập nhật."))),
+            lambda out: ((title(E["warn"], f"{param} thất bại", pre(hostvn._nginx_ctl_error(out)))
+                          if hostvn._nginx_ctl_error(out)
+                          else title(E["confirm"], param,
+                                     pre(hostvn._ctl_reason(out, "Đã cập nhật.")))),
                          menus.back_only("m|admin")), est=90.0)
     if what == "nodejs":
         return await _progress_op(
@@ -1781,15 +1857,17 @@ async def cb_yes(update, context, what, params):
         return await _progress_op(
             update, True, f"{E['log']} <b>Đang xoá error log</b>…",
             asyncio.to_thread(_clear_logs),
-            lambda msg: (title(E["confirm"], "Xoá log", texts.esc(msg)),
-                         menus.back_only("m|log")), est=10.0)
+            lambda r: ((title(E["confirm"], "Xoá log", texts.esc(r[1])) if r[0]
+                        else title(E["warn"], "Xoá log có lỗi", pre(r[1]))),
+                       menus.back_only("m|log")), est=10.0)
     if what == "clrall":
         return await _progress_op(
             update, True, f"{E['cache']} <b>Đang xoá toàn bộ cache</b>…",
             asyncio.to_thread(hostvn.cache_clear_all),
-            lambda msg: (title(E["confirm"], "Xoá cache",
-                               f"<code>{progress.bar(100)}</code>\n{texts.esc(msg)}"),
-                         menus.back_only("m|cache")), est=30.0)
+            lambda r: ((title(E["confirm"], "Xoá cache",
+                              f"<code>{progress.bar(100)}</code>\n{texts.esc(r[1])}") if r[0]
+                        else title(E["warn"], "Xoá cache thất bại", pre(r[1]))),
+                       menus.back_only("m|cache")), est=30.0)
     if what in ("pkginstall", "pkguninstall"):
         inst = what == "pkginstall"
         return await _progress_op(
@@ -1823,16 +1901,19 @@ async def cb_yes(update, context, what, params):
             update, True, f"{E['ssl']} <b>SSL Alias</b> — {texts.esc(param)}…",
             asyncio.to_thread(hostvn.run_ctl, f"{hostvn.domain_index(param)}\n1",
                               f"{hostvn.SSLCTL}/le_alias_domain", 300),
-            lambda out: (title(E["info"], "SSL Alias domain",
-                               pre(hostvn._ctl_reason(out, "Đã chạy xong."))),
+            lambda out: ((title(E["warn"], "SSL Alias domain thất bại", pre(hostvn._nginx_ctl_error(out)))
+                          if hostvn._nginx_ctl_error(out)
+                          else title(E["info"], "SSL Alias domain",
+                                     pre(hostvn._ctl_reason(out, "Đã chạy xong.")))),
                          menus.back_only("m|ssl")),
             est=90.0)
     if what == "sslrenew":
         return await _progress_op(
             update, True, f"{E['refresh']} <b>Đang gia hạn toàn bộ SSL</b>…",
             asyncio.to_thread(hostvn.ssl_renew_all),
-            lambda r: (title(E["confirm"], "Gia hạn SSL",
-                             f"<code>{progress.bar(100)}</code>\n{texts.esc(r[1])}"),
+            lambda r: ((title(E["confirm"], "Gia hạn SSL",
+                              f"<code>{progress.bar(100)}</code>\n{texts.esc(r[1])}") if r[0]
+                        else title(E["warn"], "Gia hạn SSL thất bại", pre(r[1]))),
                        menus.back_only("m|ssl")),
             est=180.0,
             stages=[(50, f"{E['ssl']} <b>Đang liên hệ Let's Encrypt</b>…")])

@@ -28,7 +28,7 @@ do
     printf "%s8. Enable/Disable Telegram notify%s\n" "${GREEN}" "${NC}"
     printf "%s9. Download file via Google Drive%s\n" "${GREEN}" "${NC}"
     printf "%s========================================%s\n" "${GREEN}" "${NC}"
-    read -r -p " ${SELECT_OPTION} " CHOICE
+    read -r -p " ${SELECT_OPTION} " CHOICE || exit 0
     if [ -z "${CHOICE}" ]
     then
         CHOICE=1

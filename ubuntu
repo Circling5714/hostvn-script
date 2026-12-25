@@ -23,7 +23,7 @@ LIST_OS_VER_SUPPORT=('22.04' '24.04' '26.04')
 DIR=$(pwd)
 
 # Set link
-SCRIPT_LINK="${HOSTVN_SCRIPT_LINK:-https://circling5714.github.io/hostvn-script}"
+SCRIPT_LINK="${HOSTVN_SCRIPT_LINK:-https://ngvannguyen.github.io/hostvn-script}"
 LOCAL_DIR="${HOSTVN_LOCAL_DIR}"
 
 welcome(){
@@ -49,6 +49,8 @@ apt autoremove -y
 
 # Remove unnecessary services
 remove_old_service(){
+    apt-mark unhold nginx nginx-common nginx-core nginx-full 2>/dev/null || true
+    rm -f /etc/apt/sources.list.d/nginx.list /etc/apt/sources.list.d/nginx.sources /usr/share/keyrings/nginx-archive-keyring.gpg 2>/dev/null || true
     apt-get -y remove mysql* mariadb* php* apache2* postfix* nginx* fail2ban
     rm -rf /etc/nginx/nginx.conf /etc/nginx/alias /etc/nginx/rewrite /etc/nginx/ssl /etc/nginx/wordpress
     rm -rf /etc/nginx/apps /etc/nginx/extra /etc/nginx/redirect /etc/nginx/rocket-nginx
@@ -57,9 +59,9 @@ remove_old_service(){
     rm -rf /etc/php
     rm -rf /var/hostvn
     rm -rf /etc/my.cnf
-    rm -rf /etc/mysql
     rm -rf /var/lib/mysql
-    rm -rf /run/mysqld
+    rm -rf /run/mysqld/* 2>/dev/null || true
+    mkdir -p /run/mysqld
     rm -rf /etc/fail2ban
     rm -rf /usr/share/nginx
     rm -rf /usr/share/nginx_module/
@@ -86,7 +88,7 @@ install_requirement(){
     apt-get install build-essential gcc g++ make flex bison openssl libssl-dev perl perl-base perl-modules libperl-dev \
         libperl4-corelibs-perl libwww-perl libaio-dev gifsicle webp libde265-dev \
         zlib1g zlib1g-dev libcap-dev cron bzip2 zip automake autoconf libtool cmake python3 libdb-dev libsasl2-dev \
-        libncurses-dev libsystemd-dev bind9 dnsutils quota patch logrotate rsyslog libc6-dev libexpat1-dev \
+        libncurses-dev libsystemd-dev dnsutils quota patch logrotate rsyslog libc6-dev libexpat1-dev \
         libcrypt-openssl-rsa-perl libnuma-dev libnuma1 git dos2unix ipcalc unzip net-tools wget apache2-utils grc \
         libjpeg-dev libpng-dev libtiff-dev libgif-dev libwebp-dev imagemagick libpcre2-dev uuid-dev \
         gnupg2 ca-certificates lsb-release libxml2-dev libcurl4-openssl-dev liblmdb-dev pkgconf \
@@ -170,10 +172,8 @@ download_script(){
 
 welcome
 if [[ " ${LIST_OS_VER_SUPPORT[*]} " == *" ${OS_VER} "* ]]; then
-    if [ "${OS_VER}" == "26.04" ]; then
-        printf "${RED}%s${NC}\n" "Luu y: Ubuntu 26.04 dang o che do thu nghiem (experimental)."
-        printf "${RED}%s${NC}\n" "PPA ondrej/php co the chua ho tro 26.04, khi do script se dung PHP mac dinh cua Ubuntu."
-        sleep 3
+    if [ "${OS_VER}" == "26.04" ] || [ "${OS_VER}" == "24.04" ]; then
+        echo "Phat hien Ubuntu ${OS_VER}. Script ho tro day du kho goi Sury PHP va MariaDB."
     fi
     remove_old_service
     install_requirement

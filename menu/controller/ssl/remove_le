@@ -49,24 +49,34 @@ _select_ssl_le_website(){
 }
 
 _remove_ssl_cert(){
-    rm -rf "${SSL_DIR}"/"${domain}"/key.pem
-    rm -rf "${SSL_DIR}"/"${domain}"/cert.pem
-    rm -rf /root/.acme.sh/"${domain}"
-    sed -i '/https.conf/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate_key/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate /etc/nginx/ssl/server/server.crt;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate_key /etc/nginx/ssl/server/server.key;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a return 404;" "${VHOST_DIR}"/"${domain}".conf
-
-    if nginx -t; then
-        _restart_service
-        clear
-        printf "%s\n" "${GREEN}Cau hinh thanh cong.${NC}"
-    else
-        nginx -t
+    [ -n "${domain}" ] || return 1
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem" || {
+        nginx_bak_rollback
+        return 1
+    }
+    rm -f "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem"
+    if ! sed -i '/https.conf/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i '/ssl_certificate/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i '/ssl_certificate_key/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a ssl_certificate /etc/nginx/ssl/server/server.crt;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a ssl_certificate_key /etc/nginx/ssl/server/server.key;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a\\    #error_page 404 /hvn_404.html;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a\\    # return 404;" "${VHOST_DIR}/${domain}.conf"; then
+        nginx_bak_rollback
         printf "%s\n" "${RED}${lang_error_vhost}${NC}"
         printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
+    fi
+
+    if nginx_safe_reload stack; then
+        rm -rf "/root/.acme.sh/${domain:?}"
+        clear
+        printf "%s\n" "${GREEN}Go bo SSL LE cho ten mien ${domain} thanh cong.${NC}"
+    else
+        printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+        printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
     fi
 }
 
@@ -169,16 +179,6 @@ else
     if [ -z "${ALERT}" ]; then
         _select_source
         _remove_ssl_cert
-        #_recreate_vhost
-        if nginx -t; then
-            _restart_service
-            clear
-            printf "%s\n" "${GREEN}Go bo SSL LE cho ten mien ${domain} thanh cong."
-        else
-            nginx -t
-            printf "%s\n" "${RED}${lang_error_vhost}${NC}"
-            printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
-        fi
     else
         clear
         printf "%s\n" "${ALERT}"

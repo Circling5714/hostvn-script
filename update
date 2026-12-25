@@ -1,16 +1,102 @@
 #!/bin/bash
 
 printf "%s\n" "Dang update vui long doi...."
-script_version="1.1.1"
-UPDATE_LINK="${HOSTVN_SCRIPT_LINK:-https://circling5714.github.io/hostvn-script}"
-IPADDRESS=$(grep -w "IPADDRESS" "/var/hostvn/ipaddress" | cut -f2 -d'=')
-RAM_TOTAL=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+UPDATE_LINK="${HOSTVN_SCRIPT_LINK:-https://ngvannguyen.github.io/hostvn-script}"
+CACHE_BUST="t=$(date +%s)"
+script_version=$(curl -fsS --max-time 15 "${UPDATE_LINK}/version?${CACHE_BUST}" 2>/dev/null | grep '^script_version=' | cut -d'=' -f2)
+if [ -z "${script_version}" ]; then
+    echo "ERROR: Khong lay duoc script_version tu ${UPDATE_LINK}/version. Huy cap nhat."
+    exit 1
+fi
+IPADDRESS=""
+[ -f "/var/hostvn/ipaddress" ] && IPADDRESS=$(grep -w "IPADDRESS" "/var/hostvn/ipaddress" | cut -f2 -d'=')
+RAM_TOTAL=$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null)
+RAM_TOTAL=${RAM_TOTAL:-0}
 
-php1_version=$(grep -w "php1_version" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
-php2_version=$(grep -w "php2_version" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
+php1_version=""
+php2_version=""
+if [ -f "/var/hostvn/.hostvn.conf" ]; then
+    php1_version=$(grep -w "php1_version" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
+    php2_version=$(grep -w "php2_version" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
+fi
+
+UPDATE_FAILED=0
+BAK_DIR="/tmp/hostvn_update_bak_$$"
+mkdir -p "${BAK_DIR}"
+trap 'rm -rf "${BAK_DIR}"' EXIT
+
+# Sao luu cau hinh dich vu truoc khi thuc hien bat ky thay doi nao
+[ -d /etc/nginx ] && cp -a /etc/nginx "${BAK_DIR}/nginx"
+[ -d /etc/php ] && cp -a /etc/php "${BAK_DIR}/php"
+[ -f /etc/mysql/my.cnf ] && cp -a /etc/mysql/my.cnf "${BAK_DIR}/my.cnf"
+[ -d /etc/fail2ban ] && cp -a /etc/fail2ban "${BAK_DIR}/fail2ban"
+
+_safe_reload_nginx() {
+    if nginx -t >/dev/null 2>&1; then
+        systemctl reload nginx 2>/dev/null || systemctl start nginx 2>/dev/null
+        return $?
+    fi
+    echo "ERROR: Cau hinh Nginx bi loi (nginx -t). Dang tu dong rollback..."
+    nginx -t || true
+    if [ -d "${BAK_DIR}/nginx" ]; then
+        [ -d /etc/nginx ] && { rm -rf "${BAK_DIR}/nginx_broken"; mv /etc/nginx "${BAK_DIR}/nginx_broken"; }
+        [ ! -e /etc/nginx ] && cp -a "${BAK_DIR}/nginx" /etc/nginx
+        nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true
+    fi
+    return 1
+}
+
+_safe_reload_php() {
+    local v fpm_bin rc=0
+    for v in "${php1_version}" "${php2_version}"; do
+        [ -z "${v}" ] && continue
+        [ -d "/etc/php/${v}/fpm" ] || continue
+        fpm_bin=$(command -v "php-fpm${v}" 2>/dev/null || echo "/usr/sbin/php-fpm${v}")
+        if [ -x "${fpm_bin}" ] && ! "${fpm_bin}" -t >/dev/null 2>&1; then
+            echo "ERROR: Cau hinh PHP-FPM ${v} bi loi. Dang tu dong rollback..."
+            "${fpm_bin}" -t || true
+            if [ -d "${BAK_DIR}/php/${v}" ]; then
+                [ -d "/etc/php/${v}" ] && { rm -rf "${BAK_DIR}/php_${v}_broken"; mv "/etc/php/${v}" "${BAK_DIR}/php_${v}_broken"; }
+                [ ! -e "/etc/php/${v}" ] && cp -a "${BAK_DIR}/php/${v}" "/etc/php/${v}"
+            fi
+            rc=1
+        else
+            systemctl reload "php${v}-fpm" 2>/dev/null || systemctl restart "php${v}-fpm" 2>/dev/null || rc=1
+        fi
+    done
+    return "${rc}"
+}
+
+_validate_mariadb_config() {
+    local bin
+    bin=$(command -v mariadbd 2>/dev/null || command -v mysqld 2>/dev/null || true)
+    [ -n "${bin}" ] || return 0
+    if "${bin}" --no-defaults --help --verbose 2>/dev/null | grep -q -- '--validate-config'; then
+        "${bin}" --user=mysql --validate-config
+    else
+        "${bin}" --user=mysql --verbose --help >/dev/null
+    fi
+}
+
+_safe_restart_mariadb() {
+    if ! _validate_mariadb_config >/dev/null 2>&1; then
+        echo "ERROR: Cau hinh MariaDB (/etc/mysql/my.cnf) khong hop le. Dang tu dong rollback..."
+        _validate_mariadb_config || true
+        [ -f "${BAK_DIR}/my.cnf" ] && cp -a "${BAK_DIR}/my.cnf" /etc/mysql/my.cnf
+        return 1
+    fi
+    if ! systemctl restart mariadb 2>/dev/null || ! systemctl is-active --quiet mariadb; then
+        echo "ERROR: Khoi dong lai MariaDB that bai. Dang tu dong rollback /etc/mysql/my.cnf..."
+        [ -f "${BAK_DIR}/my.cnf" ] && cp -a "${BAK_DIR}/my.cnf" /etc/mysql/my.cnf
+        systemctl restart mariadb 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
 
 mariadb_calculation() {
-    if [[ ${RAM_TOTAL} -gt 400000 && ${RAM_TOTAL} -le 2099152 ]]; then #1GB Ram
+    RAM_TOTAL=${RAM_TOTAL:-0}
+    if [[ "${RAM_TOTAL}" -gt 400000 && "${RAM_TOTAL}" -le 2099152 ]]; then #1GB Ram
         max_allowed_packet="32M"
         back_log="100"
         max_connections="150"
@@ -44,7 +130,7 @@ mariadb_calculation() {
         write_buffer="16M"
     fi
 
-    if [[ ${RAM_TOTAL} -gt 2099152 && ${RAM_TOTAL} -le 4198304 ]]; then #2GB Ram
+    if [[ "${RAM_TOTAL}" -gt 2099152 && "${RAM_TOTAL}" -le 4198304 ]]; then #2GB Ram
         max_allowed_packet="48M"
         back_log="200"
         max_connections="200"
@@ -78,7 +164,7 @@ mariadb_calculation() {
         write_buffer="16M"
     fi
 
-    if [[ ${RAM_TOTAL} -gt 4198304 && ${RAM_TOTAL} -le 8396608 ]]; then #4GB Ram
+    if [[ "${RAM_TOTAL}" -gt 4198304 && "${RAM_TOTAL}" -le 8396608 ]]; then #4GB Ram
         max_allowed_packet="64M"
         back_log="200"
         max_connections="350"
@@ -112,7 +198,7 @@ mariadb_calculation() {
         write_buffer="32M"
     fi
 
-    if [[ ${RAM_TOTAL} -gt 8396608 && ${RAM_TOTAL} -le 16793216 ]]; then #8GB Ram
+    if [[ "${RAM_TOTAL}" -gt 8396608 && "${RAM_TOTAL}" -le 16793216 ]]; then #8GB Ram
         max_allowed_packet="64M"
         back_log="512"
         max_connections="400"
@@ -146,7 +232,7 @@ mariadb_calculation() {
         write_buffer="64M"
     fi
 
-    if [[ ${RAM_TOTAL} -gt 16793216 && ${RAM_TOTAL} -le 33586432 ]]; then #16GB Ram
+    if [[ "${RAM_TOTAL}" -gt 16793216 && "${RAM_TOTAL}" -le 33586432 ]]; then #16GB Ram
         max_allowed_packet="64M"
         back_log="768"
         max_connections="500"
@@ -249,62 +335,151 @@ mariadb_calculation() {
     fi
 }
 
-# Update Menu
-cd /var/hostvn
-rm -rf menu
-wget "${UPDATE_LINK}"/menu.tar.gz
-tar -xvf menu.tar.gz &> /dev/null && rm -rf menu.tar.gz
+# Update Menu (Staging -> Kiem tra cu phap -> Swap an toan, giu lai menu.bak de rollback)
+cd /var/hostvn || exit 1
+rm -f menu_new.tar.gz
+if curl -fsSL --max-time 60 -o menu_new.tar.gz "${UPDATE_LINK}/menu.tar.gz?${CACHE_BUST}" && tar -tzf menu_new.tar.gz > /dev/null 2>&1; then
+    mkdir -p "${BAK_DIR}/stage"
+    if ! tar -xf menu_new.tar.gz -C "${BAK_DIR}/stage" || [ ! -f "${BAK_DIR}/stage/menu/hostvn" ]; then
+        echo "ERROR: Giai nen menu_new.tar.gz that bai hoac thieu menu/hostvn. Giu nguyen menu hien tai."
+        rm -f menu_new.tar.gz
+        exit 1
+    fi
+
+    # Chuan hoa quyen va dinh dang LF trong thu muc tam truoc khi kiem tra cu phap
+    chmod +x "${BAK_DIR}/stage/menu"/* "${BAK_DIR}/stage/menu"/*/* "${BAK_DIR}/stage/menu"/*/*/* "${BAK_DIR}/stage/menu"/*/*/*/* 2>/dev/null || true
+    chmod +x "${BAK_DIR}/stage/menu/cronjob"/* 2>/dev/null || true
+    find "${BAK_DIR}/stage/menu" -type f -exec dos2unix -q {} + 2>/dev/null || true
+
+    # Kiem tra cu phap toan bo bash script trong ban cap nhat truoc khi thay the
+    syntax_err=0
+    while IFS= read -r -d '' sf; do
+        first_line=$(head -n 1 "${sf}" 2>/dev/null || true)
+        if [[ "${first_line}" == "#!"*bash* ]]; then
+            if ! bash -n "${sf}"; then
+                echo "ERROR: Loi cu phap Bash trong goi cap nhat: ${sf}"
+                syntax_err=1
+            fi
+        elif [[ "${first_line}" == "#!"*/sh* ]]; then
+            if ! sh -n "${sf}"; then
+                echo "ERROR: Loi cu phap sh trong goi cap nhat: ${sf}"
+                syntax_err=1
+            fi
+        fi
+    done < <(find "${BAK_DIR}/stage/menu" -path "${BAK_DIR}/stage/menu/template" -prune -o -type f -print0)
+
+    # Kiem tra cu phap Python cua Telegram Bot (neu co python3/venv)
+    py_bin=""
+    if [ -x "/var/hostvn/menu/telegram_bot/venv/bin/python" ]; then
+        py_bin="/var/hostvn/menu/telegram_bot/venv/bin/python"
+    elif command -v python3 >/dev/null 2>&1; then
+        py_bin="python3"
+    fi
+    if [ -n "${py_bin}" ] && ls "${BAK_DIR}/stage/menu/telegram_bot"/*.py >/dev/null 2>&1; then
+        if ! "${py_bin}" -m py_compile "${BAK_DIR}/stage/menu/telegram_bot"/*.py; then
+            echo "ERROR: Loi cu phap Python trong telegram_bot cua goi cap nhat."
+            syntax_err=1
+        fi
+    fi
+
+    if [ "${syntax_err}" -ne 0 ]; then
+        echo "ERROR: Goi menu moi co loi cu phap. Huy cap nhat, giu nguyen /var/hostvn/menu hien tai."
+        rm -f menu_new.tar.gz
+        exit 1
+    fi
+
+    # Bao ton venv cua telegram bot truoc khi doi thu muc menu/
+    if [ -d "/var/hostvn/menu/telegram_bot/venv" ]; then
+        mv /var/hostvn/menu/telegram_bot/venv "${BAK_DIR}/tgbot_venv"
+    fi
+    [ -e /var/hostvn/menu.bak ] && rm -rf /var/hostvn/menu.bak
+    [ -d /var/hostvn/menu ] && mv /var/hostvn/menu /var/hostvn/menu.bak
+    mv "${BAK_DIR}/stage/menu" /var/hostvn/menu
+    rm -f menu_new.tar.gz
+    # Khoi phuc venv sau khi swap
+    if [ -d "${BAK_DIR}/tgbot_venv" ]; then
+        mkdir -p /var/hostvn/menu/telegram_bot
+        mv "${BAK_DIR}/tgbot_venv" /var/hostvn/menu/telegram_bot/venv
+    fi
+else
+    echo "ERROR: Khong the tai hoac file menu.tar.gz bi loi! Giu nguyen menu hien tai."
+    rm -f menu_new.tar.gz
+    exit 1
+fi
 clear
-cd menu
-chmod +x ./* &> /dev/null
-chmod +x ./*/* &> /dev/null
-chmod +x ./*/*/* &> /dev/null
-chmod +x ./*/*/*/* &> /dev/null
-chmod +x /var/hostvn/menu/cronjob/* &> /dev/null
-dos2unix ./* &> /dev/null
-dos2unix ./*/* &> /dev/null
-dos2unix ./*/*/* &> /dev/null
-dos2unix ./*/*/*/* &> /dev/null
-rm -rf /usr/bin/hostvn
-mv /var/hostvn/menu/hostvn /usr/bin/hostvn
-sed -i '/script_version=/d' /var/hostvn/.hostvn.conf
+cd /var/hostvn/menu || exit 1
+cp -f /var/hostvn/menu/hostvn /usr/bin/hostvn.tmp && chmod +x /usr/bin/hostvn.tmp && mv -f /usr/bin/hostvn.tmp /usr/bin/hostvn
+rm -f /var/hostvn/menu/hostvn
+[ -f /var/hostvn/.hostvn.conf ] && sed -i '/script_version=/d' /var/hostvn/.hostvn.conf
 echo "script_version=${script_version}" >> /var/hostvn/.hostvn.conf
 
 # Loi chao SSH: xoa ban cu roi ghi lai. Khong lam buoc nay thi may DA CAI giu
 # nguyen loi chao cu mai mai, du script da doi thuong hieu.
-sed -i \
-    -e '/Cam on ban da su dung dich vu cua/d' \
-    -e '/Cai dat va toi uu LEMP Stack tren Ubuntu/d' \
-    -e '/Neu can ho tro vui long truy cap/d' \
-    -e '/Truoc khi dat cau hoi vui long xem Document/d' \
-    -e '/De mo menu ban go lenh sau: hostvn/d' \
-    "$HOME"/.bashrc 2>/dev/null
-{
-    echo "echo \"HostVN Scripts — Cai dat va toi uu LEMP Stack tren Ubuntu\""
-    echo "echo \"Neu can ho tro vui long truy cap https://www.facebook.com/groups/hostvn.vn\""
-    echo "echo \"Truoc khi dat cau hoi vui long xem Document: https://github.com/Circling5714/hostvn-script\""
-    echo "echo \"De mo menu ban go lenh sau: hostvn\""
-} >> "$HOME"/.bashrc
+if [ -n "${HOME:-}" ]; then
+    [ -f "${HOME}/.bashrc" ] && sed -i \
+        -e '/Cam on ban da su dung dich vu cua/d' \
+        -e '/Cai dat va toi uu LEMP Stack tren Ubuntu/d' \
+        -e '/Neu can ho tro vui long truy cap/d' \
+        -e '/Truoc khi dat cau hoi vui long xem Document/d' \
+        -e '/De mo menu ban go lenh sau: hostvn/d' \
+        "${HOME}/.bashrc" 2>/dev/null
+    {
+        echo "echo \"HostVN Scripts — Cai dat va toi uu LEMP Stack tren Ubuntu\""
+        echo "echo \"Neu can ho tro vui long truy cap https://www.facebook.com/groups/hostvn.vn\""
+        echo "echo \"Truoc khi dat cau hoi vui long xem Document: https://github.com/ngvannguyen/hostvn-script\""
+        echo "echo \"De mo menu ban go lenh sau: hostvn\""
+    } >> "${HOME}/.bashrc"
+fi
 
 # if [ ! -f '/usr/bin/mariadb-backup' ]; then
 #     apt install mariadb-backup -y
 # fi
 
+# Migrate existing virtual hosts from listen ... http2 to modern syntax
+for vhost_file in /etc/nginx/conf.d/*.conf /etc/nginx/alias/*.conf; do
+    if [ -f "${vhost_file}" ] && grep -q 'listen .*http2;' "${vhost_file}"; then
+        sed -i 's/listen 443 ssl http2;/listen 443 ssl;/g' "${vhost_file}"
+        sed -i 's/listen \[::\]:443 ssl http2;/listen [::]:443 ssl;/g' "${vhost_file}"
+        if ! grep -q 'http2 on;' "${vhost_file}"; then
+            sed -i '/listen 443 ssl;/a \    http2 on;' "${vhost_file}"
+        fi
+    fi
+done
+
+# Create wrappers to silence MariaDB 11.4+ deprecation warnings
+for cmd in mysql:mariadb mysqldump:mariadb-dump mysqlshow:mariadb-show mysqladmin:mariadb-admin mysqlcheck:mariadb-check mysqlimport:mariadb-import mysqlupgrade:mariadb-upgrade; do
+    legacy="${cmd%%:*}"
+    modern="${cmd##*:}"
+    cat > "/usr/local/bin/${legacy}" << EOF
+#!/bin/sh
+exec /usr/bin/${modern} "\$@"
+EOF
+    chmod +x "/usr/local/bin/${legacy}"
+done
+
 # Update Nginx config
-check_disable_xmlrpc=$(grep -w "=" "/etc/nginx/wordpress/disable_xmlrpc.conf")
-if [ -z "${check_disable_xmlrpc}" ]; then
-    rm -rf /etc/nginx/wordpress/disable_xmlrpc.conf
-    cat >> "/etc/nginx/wordpress/disable_xmlrpc.conf" << END
+if [ -d /etc/nginx ]; then
+    mkdir -p /etc/nginx/wordpress
+    check_disable_xmlrpc=""
+    [ -f "/etc/nginx/wordpress/disable_xmlrpc.conf" ] && check_disable_xmlrpc=$(grep -w "=" "/etc/nginx/wordpress/disable_xmlrpc.conf")
+    if [ -z "${check_disable_xmlrpc}" ]; then
+        rm -rf /etc/nginx/wordpress/disable_xmlrpc.conf
+        cat >> "/etc/nginx/wordpress/disable_xmlrpc.conf" << END
 # Disable XML-RPC
 location = /xmlrpc.php { deny all; access_log off; log_not_found off; }
 END
-fi
+    fi
 
-check_wp_snapshots=$(grep -w "wp-snapshots" "/etc/nginx/wordpress/wordpress_secure.conf")
-check_wp_comment=$(grep -w "wp-comments" "/etc/nginx/wordpress/wordpress_secure.conf")
-check_request_method=$(grep -w "request_method" "/etc/nginx/wordpress/wordpress_secure.conf")
-if [[ -z "${check_wp_snapshots}" || -n "${check_request_method}" || -n "${check_wp_comment}" ]]; then
-    cat > "/etc/nginx/wordpress/wordpress_secure.conf" << END
+    check_wp_snapshots=""
+    check_wp_comment=""
+    check_request_method=""
+    if [ -f "/etc/nginx/wordpress/wordpress_secure.conf" ]; then
+        check_wp_snapshots=$(grep -w "wp-snapshots" "/etc/nginx/wordpress/wordpress_secure.conf")
+        check_wp_comment=$(grep -w "wp-comments" "/etc/nginx/wordpress/wordpress_secure.conf")
+        check_request_method=$(grep -w "request_method" "/etc/nginx/wordpress/wordpress_secure.conf")
+    fi
+    if [[ -z "${check_wp_snapshots}" || -n "${check_request_method}" || -n "${check_wp_comment}" ]]; then
+        cat > "/etc/nginx/wordpress/wordpress_secure.conf" << END
 rewrite /wp-admin$ \$scheme://\$host\$uri/ permanent;
 
 location /wp-includes/{
@@ -337,53 +512,92 @@ location /wp-content/cache {
     location ~ \.php\$ { deny all; access_log off; log_not_found off; }
 }
 END
+    fi
 fi
 
 # Update cronjob
-cron_cf_exists=$(crontab -l | grep -w 'updateCloudflareRangeIP')
+cron_cf_exists=$(crontab -l 2>/dev/null | grep -w 'updateCloudflareRangeIP' || true)
 if [ -z "${cron_cf_exists}" ]; then
-    crontab -l > updateCf
-    echo "0 3 * * * bash /var/hostvn/menu/cronjob/updateCloudflareRangeIP >/dev/null 2>&1" >> updateCf
-    crontab updateCf
-    rm -rf updateCf
+    crontab -l 2>/dev/null > "${BAK_DIR}/updateCf" || true
+    echo "0 3 * * * bash /var/hostvn/menu/cronjob/updateCloudflareRangeIP >/dev/null 2>&1" >> "${BAK_DIR}/updateCf"
+    crontab "${BAK_DIR}/updateCf"
+    rm -f "${BAK_DIR}/updateCf"
 fi
 
 # Update fail2ban config
-
-admin_port=$(grep -w "admin_port" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
-ssh_port=$(grep -w "ssh_port" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
-admin_email=$(grep -w "admin_email" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
-check_jail_local_config=$(grep -w "${admin_port}" "/etc/fail2ban/jail.local")
-
-if [ -z "${check_jail_local_config}" ]; then
-    rm -rf /etc/fail2ban/jail.local
-    if [ -f "/var/hostvn/custom/fail2ban/jail.local" ]; then
-        cp /var/hostvn/custom/fail2ban/jail.local /etc/fail2ban/jail.local
-    else
-        cp /var/hostvn/menu/template/fail2ban/jail.local /etc/fail2ban/jail.local
-    fi
-
-    sed -i "s/SSH_PORT/${ssh_port}/g" /etc/fail2ban/jail.local
-    sed -i "s/ADMIN_PORT/${admin_port}/g" /etc/fail2ban/jail.local
-    sed -i "s/ADMIN_EMAIL/${admin_email}/g" /etc/fail2ban/jail.local
+admin_port=""
+ssh_port=""
+admin_email=""
+if [ -f "/var/hostvn/.hostvn.conf" ]; then
+    admin_port=$(grep -w "admin_port" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
+    ssh_port=$(grep -w "ssh_port" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
+    admin_email=$(grep -w "admin_email" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
 fi
 
-check_http_auth_config=$(grep -w "${admin_port}" "/etc/fail2ban/jail.d/nginx-http-auth.conf")
-if [[ -z "${check_http_auth_config}" ]]; then
-    cat > "/etc/fail2ban/jail.d/nginx-http-auth.conf" << END
+if [ -d /etc/fail2ban ]; then
+    f2b_changed=0
+    # Bao ton ignoreip nguoi dung da sua tay (jail.local / defaults.conf) sang zz-whitelist.local
+    if [ ! -f /etc/fail2ban/jail.d/zz-whitelist.local ] && [ -f /var/hostvn/menu/helpers/function ]; then
+        # shellcheck disable=SC1091
+        source /var/hostvn/menu/helpers/function 2>/dev/null || true
+        if declare -F preserve_f2b_ignoreip >/dev/null 2>&1; then
+            preserve_f2b_ignoreip && [ -f /etc/fail2ban/jail.d/zz-whitelist.local ] && f2b_changed=1
+        fi
+    fi
+
+    mkdir -p /etc/fail2ban/jail.d
+
+    if [ -n "${admin_port}" ]; then
+        check_jail_local_config=""
+        [ -f "/etc/fail2ban/jail.local" ] && check_jail_local_config=$(grep -w "${admin_port}" "/etc/fail2ban/jail.local")
+
+        if [ -z "${check_jail_local_config}" ]; then
+            f2b_tpl=""
+            if [ -f "/var/hostvn/custom/fail2ban/jail.local" ]; then
+                f2b_tpl="/var/hostvn/custom/fail2ban/jail.local"
+            elif [ -f "/var/hostvn/menu/template/fail2ban/jail.local" ]; then
+                f2b_tpl="/var/hostvn/menu/template/fail2ban/jail.local"
+            fi
+            if [ -n "${f2b_tpl}" ] && cp -f "${f2b_tpl}" /etc/fail2ban/jail.local; then
+                f2b_changed=1
+                sed -i "s/SSH_PORT/${ssh_port}/g" /etc/fail2ban/jail.local
+                sed -i "s/ADMIN_PORT/${admin_port}/g" /etc/fail2ban/jail.local
+                sed -i "s/ADMIN_EMAIL/${admin_email}/g" /etc/fail2ban/jail.local
+            fi
+        fi
+
+        check_http_auth_config=""
+        [ -f "/etc/fail2ban/jail.d/nginx-http-auth.conf" ] && check_http_auth_config=$(grep -w "${admin_port}" "/etc/fail2ban/jail.d/nginx-http-auth.conf")
+        if [[ -z "${check_http_auth_config}" ]]; then
+            f2b_changed=1
+            cat > "/etc/fail2ban/jail.d/nginx-http-auth.conf" << END
 [nginx-http-auth]
 enabled  = true
 filter   = nginx-http-auth
 port     = ${admin_port}
-logpath  = /var/log/nginx/error.log;
+logpath  = /var/log/nginx/error.log
 maxretry = 5
 bantime  = 86400
 END
+        fi
+    fi
+
+    if [ "${f2b_changed}" -eq 1 ]; then
+        if command -v fail2ban-client >/dev/null 2>&1 && ! fail2ban-client -t >/dev/null 2>&1; then
+            echo "ERROR: Cau hinh Fail2ban bi loi. Dang tu dong rollback..."
+            if [ -d "${BAK_DIR}/fail2ban" ]; then
+                [ -d /etc/fail2ban ] && { rm -rf "${BAK_DIR}/fail2ban_broken"; mv /etc/fail2ban "${BAK_DIR}/fail2ban_broken"; }
+                [ ! -e /etc/fail2ban ] && cp -a "${BAK_DIR}/fail2ban" /etc/fail2ban
+            fi
+            UPDATE_FAILED=1
+        else
+            systemctl reload fail2ban 2>/dev/null || systemctl restart fail2ban 2>/dev/null || UPDATE_FAILED=1
+        fi
+    fi
 fi
 
-systemctl restart fail2ban
-
-check_web_apps_config=$(grep -w "nginx_error" "/etc/nginx/web_apps.conf")
+check_web_apps_config=""
+[ -f "/etc/nginx/web_apps.conf" ] && check_web_apps_config=$(grep -w "nginx_error" "/etc/nginx/web_apps.conf")
 if [ -n "${check_web_apps_config}" ]; then
     rm -rf /etc/nginx/web_apps.conf
     cat >> "/etc/nginx/web_apps.conf" <<EOdefault_vhost
@@ -459,21 +673,27 @@ fi
 
 
 # fix phpmyadmin
-check_collation_config=$(grep -w "DefaultConnectionCollation" "/usr/share/nginx/private/phpmyadmin/config.inc.php")
-if [[ -z "${check_collation_config}" ]]; then
-    cat >> "/usr/share/nginx/private/phpmyadmin/config.inc.php" << END
+if [ -f "/usr/share/nginx/private/phpmyadmin/config.inc.php" ]; then
+    check_collation_config=$(grep -w "DefaultConnectionCollation" "/usr/share/nginx/private/phpmyadmin/config.inc.php")
+    if [[ -z "${check_collation_config}" ]]; then
+        cat >> "/usr/share/nginx/private/phpmyadmin/config.inc.php" << END
 \$cfg['DefaultCharset'] = 'utf8';
 \$cfg['DefaultConnectionCollation'] = 'utf8_general_ci';
 END
+    fi
 fi
 
-check_nginx_rlimit_nofile=$(grep -w "#worker_rlimit_nofile" "/etc/nginx/nginx.conf")
-if [ -n "${check_nginx_rlimit_nofile}" ]; then
-    sed -i "s/#worker_rlimit_nofile/worker_rlimit_nofile/g" /etc/nginx/nginx.conf
+if [ -f "/etc/nginx/nginx.conf" ]; then
+    check_nginx_rlimit_nofile=$(grep -w "#worker_rlimit_nofile" "/etc/nginx/nginx.conf")
+    if [ -n "${check_nginx_rlimit_nofile}" ]; then
+        sed -i "s/#worker_rlimit_nofile/worker_rlimit_nofile/g" /etc/nginx/nginx.conf
+    fi
 fi
 
-if [[ ! -f "/etc/nginx/wordpress/webp_express.conf" ]]; then
-    cat >> "/etc/nginx/wordpress/webp_express.conf" << EOwebp_express
+if [ -d /etc/nginx ]; then
+    mkdir -p /etc/nginx/wordpress
+    if [[ ! -f "/etc/nginx/wordpress/webp_express.conf" ]]; then
+        cat >> "/etc/nginx/wordpress/webp_express.conf" << EOwebp_express
 # WebP Express rules
 location ~* ^/?wp-content/.*\.(png|jpe?g)$ {
     add_header Vary Accept;
@@ -497,16 +717,23 @@ location ~* ^/?wp-content/.*\.(png|jpe?g)\.webp$ {
 }
 # (WebP Express rules ends here)
 EOwebp_express
+    fi
 fi
 
 if [ ! -f "/usr/local/bin/composer1" ]; then
-    wget https://getcomposer.org/download/1.10.20/composer.phar
-    mv composer.phar /usr/local/bin/composer1
-    chmod +x /usr/local/bin/composer1
+    if wget -q --timeout=30 --tries=2 -O "${BAK_DIR}/composer.phar" https://getcomposer.org/download/1.10.20/composer.phar && [ -s "${BAK_DIR}/composer.phar" ]; then
+        mkdir -p /usr/local/bin
+        mv -f "${BAK_DIR}/composer.phar" /usr/local/bin/composer1
+        chmod +x /usr/local/bin/composer1
+    else
+        rm -f "${BAK_DIR}/composer.phar"
+    fi
 fi
 
 # Update skip Nginx cache config
-rm -rf /etc/nginx/extra/skip_cache.conf
+if [ -d /etc/nginx ]; then
+    mkdir -p /etc/nginx/extra
+    rm -rf /etc/nginx/extra/skip_cache.conf
     cat >> "/etc/nginx/extra/skip_cache.conf" << EOskip_cache
 # Enable SSI
 # https://en.wikipedia.org/wiki/Server_Side_Includes
@@ -551,8 +778,8 @@ if (\$request_uri ~* "(index|litespeed).php|admin|api|cron.php|/checkout/|/accou
 }
 EOskip_cache
 
-if [ ! -f "/etc/nginx/extra/skip_cache_woo.conf" ]; then
-    cat >> "/etc/nginx/extra/skip_cache_woo.conf" << EOskip_cache_woo
+    if [ ! -f "/etc/nginx/extra/skip_cache_woo.conf" ]; then
+        cat >> "/etc/nginx/extra/skip_cache_woo.conf" << EOskip_cache_woo
 #WooCommerce
 if (\$request_uri ~* "/store.*|/cart.*|/my-account.*|/checkout.*|/addons.*") {
     set \$skip_cache 1;
@@ -564,86 +791,94 @@ if ( \$cookie_woocommerce_items_in_cart != "0" ) {
     set \$skip_cache 1;
 }
 EOskip_cache_woo
+    fi
 fi
 
-cd /var/hostvn/users
+if [ -d /var/hostvn/users ]; then
+    (
+        cd /var/hostvn/users || exit 0
+        for entry in .*.conf; do
+            [ -f "${entry}" ] || continue
+            domain_user=$(grep -w "username" "${entry}" | cut -f2 -d'=')
+            domain=${entry/.}
 
-for entry in .*.conf; do
-    domain_user=$(grep -w "username" "$entry" | cut -f2 -d'=')
-    domain=${entry/.}
-    
-    if [[ -n "$php1_version" && -f /etc/php/"$php1_version"/fpm/pool.d/"$domain" ]]; then
-        sed -i '/session.save_path/d' /etc/php/"$php1_version"/fpm/pool.d/"$domain"
-        sed -i '/soap.wsdl_cache_dir/d' /etc/php/"$php1_version"/fpm/pool.d/"$domain"
-        sed -i '/open_basedir/d' /etc/php/"$php1_version"/fpm/pool.d/"$domain"
-        echo "php_admin_value[open_basedir] = /home/${domain_user}/:/dev/urandom:/usr/share/php/:/dev/shm:/tmp" >> /etc/php/"$php1_version"/fpm/pool.d/"$domain"
+            if [ -n "${domain_user}" ]; then
+                if [[ -n "$php1_version" && -f /etc/php/"$php1_version"/fpm/pool.d/"$domain" ]]; then
+                    sed -i '/session.save_path/d' /etc/php/"$php1_version"/fpm/pool.d/"$domain"
+                    sed -i '/soap.wsdl_cache_dir/d' /etc/php/"$php1_version"/fpm/pool.d/"$domain"
+                    sed -i '/open_basedir/d' /etc/php/"$php1_version"/fpm/pool.d/"$domain"
+                    echo "php_admin_value[open_basedir] = /home/${domain_user}/:/dev/urandom:/usr/share/php/:/dev/shm:/tmp" >> /etc/php/"$php1_version"/fpm/pool.d/"$domain"
+                fi
 
-    fi
+                if [[ -n "$php2_version" && -f /etc/php/"$php2_version"/fpm/pool.d/"$domain" ]]; then
+                    sed -i '/session.save_path/d' /etc/php/"$php2_version"/fpm/pool.d/"$domain"
+                    sed -i '/soap.wsdl_cache_dir/d' /etc/php/"$php2_version"/fpm/pool.d/"$domain"
+                    sed -i '/open_basedir/d' /etc/php/"$php2_version"/fpm/pool.d/"$domain"
+                    echo "php_admin_value[open_basedir] = /home/${domain_user}/:/dev/urandom:/usr/share/php/:/dev/shm:/tmp" >> /etc/php/"$php2_version"/fpm/pool.d/"$domain"
+                fi
+            fi
 
-    if [[ -n "$php2_version" && -f /etc/php/"$php2_version"/fpm/pool.d/"$entry" ]]; then
-        sed -i '/session.save_path/d' /etc/php/"$php2_version"/fpm/pool.d/"$domain"
-        sed -i '/soap.wsdl_cache_dir/d' /etc/php/"$php2_version"/fpm/pool.d/"$domain"
-        sed -i '/open_basedir/d' /etc/php/"$php2_version"/fpm/pool.d/"$domain"
-        echo "php_admin_value[open_basedir] = /home/${domain_user}/:/dev/urandom:/usr/share/php/:/dev/shm:/tmp" >> /etc/php/"$php2_version"/fpm/pool.d/"$domain"
-    fi
+            domain=${domain//.conf}
 
-    domain=${domain//.conf}
+            if [ -n "${domain_user}" ] && [ -d "/home/${domain_user}/php" ]; then
+                rm -rf /home/"${domain_user}"/php
+                mkdir -p /home/"${domain_user}"/php
+                chown -R "${domain_user}":"${domain_user}" /home/"${domain_user}"/php
+            fi
 
-    if [ -d "/home/${domain_user}/php" ]; then
-        rm -rf /home/"${domain_user}"/php
-        mkdir -p /home/"${domain_user}"/php
-        chown -R "${domain_user}":"${domain_user}" /home/"${domain_user}"/php
-    fi
-    
-    if [ -f "/etc/nginx/php/${domain}/php_cache.conf" ]; then
-        check_php_cache=$(grep -w '$no_cache' "/etc/nginx/php/${domain}/php_cache.conf")
-        if [ -n "${check_php_cache}" ]; then
-            sed -i 's|$no_cache|$skip_cache|g' /etc/nginx/php/"${domain}"/php_cache.conf
-        fi
-    fi
+            if [ -f "/etc/nginx/php/${domain}/php_cache.conf" ]; then
+                check_php_cache=$(grep -w '$no_cache' "/etc/nginx/php/${domain}/php_cache.conf")
+                if [ -n "${check_php_cache}" ]; then
+                    sed -i 's|$no_cache|$skip_cache|g' /etc/nginx/php/"${domain}"/php_cache.conf
+                fi
+            fi
 
-    if [ -f "/etc/nginx/php/${domain}/php_no_cache.conf" ]; then
-        check_php_no_cache=$(grep -w '$no_cache' "/etc/nginx/php/${domain}/php_no_cache.conf")
-        if [ -n "${check_php_no_cache}" ]; then
-            sed -i 's|$no_cache|$skip_cache|g' /etc/nginx/php/"${domain}"/php_no_cache.conf
-        fi
-    fi
-    
-    if [ -f "/etc/nginx/php/${domain}/php_cache_woo.conf" ]; then
-        check_php_cache_woo=$(grep -w '$no_cache' "/etc/nginx/php/${domain}/php_cache_woo.conf")
-        check_skip_cache_woo=$(grep -w 'skip_cache_woo' "/etc/nginx/php/${domain}/php_cache_woo.conf")
+            if [ -f "/etc/nginx/php/${domain}/php_no_cache.conf" ]; then
+                check_php_no_cache=$(grep -w '$no_cache' "/etc/nginx/php/${domain}/php_no_cache.conf")
+                if [ -n "${check_php_no_cache}" ]; then
+                    sed -i 's|$no_cache|$skip_cache|g' /etc/nginx/php/"${domain}"/php_no_cache.conf
+                fi
+            fi
 
-        if [ -n "${check_php_cache_woo}" ]; then
-            sed -i 's|$no_cache|$skip_cache|g' /etc/nginx/php/"${domain}"/php_cache_woo.conf
-        fi
+            if [ -f "/etc/nginx/php/${domain}/php_cache_woo.conf" ]; then
+                check_php_cache_woo=$(grep -w '$no_cache' "/etc/nginx/php/${domain}/php_cache_woo.conf")
+                check_skip_cache_woo=$(grep -w 'skip_cache_woo' "/etc/nginx/php/${domain}/php_cache_woo.conf")
 
-        if [ -z "${check_skip_cache_woo}" ]; then
-            sed -i "/skip_cache.conf;/a include /etc/nginx/extra/skip_cache_woo.conf;" /etc/nginx/php/"${domain}"/php_cache_woo.conf
-        fi
-    fi
-done
+                if [ -n "${check_php_cache_woo}" ]; then
+                    sed -i 's|$no_cache|$skip_cache|g' /etc/nginx/php/"${domain}"/php_cache_woo.conf
+                fi
+
+                if [ -z "${check_skip_cache_woo}" ]; then
+                    sed -i "/skip_cache.conf;/a include /etc/nginx/extra/skip_cache_woo.conf;" /etc/nginx/php/"${domain}"/php_cache_woo.conf
+                fi
+            fi
+        done
+    )
+fi
 
 MODULE_PATH="/usr/share/nginx_module"
-more_clear_headers_v=$(curl -s ${UPDATE_LINK}/version | grep "more_clear_headers_v=" | cut -f2 -d'=')
+more_clear_headers_v=$(curl -s --connect-timeout 15 --max-time 30 "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "more_clear_headers_v=" | cut -f2 -d'=')
 
-if [[ ! -d "${MODULE_PATH}/headers-more-nginx-module-${more_clear_headers_v}" ]]; then
+if [[ -n "${more_clear_headers_v}" && ! -d "${MODULE_PATH}/headers-more-nginx-module-${more_clear_headers_v}" ]]; then
+    NGINX_VERSION=$(curl -s --connect-timeout 15 --max-time 30 "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "nginx_version=" | cut -f2 -d'=')
+    ngx_cache_purge_version=$(curl -s --connect-timeout 15 --max-time 30 "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "ngx_cache_purge_version=" | cut -f2 -d'=')
+    nginx_module_vts_v=$(curl -s --connect-timeout 15 --max-time 30 "${UPDATE_LINK}/version?${CACHE_BUST}" | grep "nginx_module_vts_v=" | cut -f2 -d'=')
+
+    if [ -n "${NGINX_VERSION}" ] && [ -n "${ngx_cache_purge_version}" ] && [ -n "${nginx_module_vts_v}" ]; then
     # Build voi PCRE2 + OpenSSL 3 cua he thong (libpcre3/OpenSSL 1.1.1 da bi go khoi Ubuntu 24.04+)
     apt-get install build-essential zlib1g-dev libpcre2-dev libssl-dev libbrotli-dev unzip uuid-dev git -y
     service nginx stop
     mkdir -p "${MODULE_PATH}"
-    NGINX_VERSION=$(curl -s ${UPDATE_LINK}/version | grep "nginx_version=" | cut -f2 -d'=')
-    ngx_cache_purge_version=$(curl -s ${UPDATE_LINK}/version | grep "ngx_cache_purge_version=" | cut -f2 -d'=')
-    nginx_module_vts_v=$(curl -s ${UPDATE_LINK}/version | grep "nginx_module_vts_v=" | cut -f2 -d'=')
 
     cd "${MODULE_PATH}" || exit
 
     rm -rf "${MODULE_PATH:?}"/*
 
-    wget -O- https://nginx.org/download/nginx-"${NGINX_VERSION}".tar.gz | tar -xz
+    wget --timeout=30 --tries=2 -O- https://nginx.org/download/nginx-"${NGINX_VERSION}".tar.gz | tar -xz
     # Fork nginx-modules/ngx_cache_purge tuong thich nginx moi (FRiCKLE goc da ngung phat trien)
-    wget -O- https://github.com/nginx-modules/ngx_cache_purge/archive/refs/tags/"${ngx_cache_purge_version}".tar.gz | tar -xz
-    wget -O- https://github.com/openresty/headers-more-nginx-module/archive/refs/tags/v"${more_clear_headers_v}".tar.gz | tar -xz
-    wget -O- https://github.com/vozlt/nginx-module-vts/archive/refs/tags/v"${nginx_module_vts_v}".tar.gz | tar -xz
+    wget --timeout=30 --tries=2 -O- https://github.com/nginx-modules/ngx_cache_purge/archive/refs/tags/"${ngx_cache_purge_version}".tar.gz | tar -xz
+    wget --timeout=30 --tries=2 -O- https://github.com/openresty/headers-more-nginx-module/archive/refs/tags/v"${more_clear_headers_v}".tar.gz | tar -xz
+    wget --timeout=30 --tries=2 -O- https://github.com/vozlt/nginx-module-vts/archive/refs/tags/v"${nginx_module_vts_v}".tar.gz | tar -xz
 
     git clone --depth 1 https://github.com/google/ngx_brotli
     cd ngx_brotli && git submodule update --init
@@ -653,7 +888,7 @@ if [[ ! -d "${MODULE_PATH}/headers-more-nginx-module-${more_clear_headers_v}" ]]
         "--user=nginx" \
         "--group=nginx" \
         "--prefix=/usr" \
-        "--sbin-path=/usr/sbin" \
+        "--sbin-path=/usr/sbin/nginx" \
         "--conf-path=/etc/nginx/nginx.conf" \
         "--pid-path=/var/run/nginx.pid" \
         "--http-log-path=/var/log/nginx/access_log" \
@@ -675,6 +910,10 @@ if [[ ! -d "${MODULE_PATH}/headers-more-nginx-module-${more_clear_headers_v}" ]]
         "--with-cc-opt='-D FD_SETSIZE=32768'"
 
         make -j"$(nproc)" && make install
+
+        # Khoa goi APT de he thong / apt upgrade khong de binary tu bien dich bang goi mac dinh
+        apt-mark hold nginx nginx-common nginx-core nginx-full 2>/dev/null || true
+        rm -f /etc/apt/sources.list.d/nginx.list /etc/apt/sources.list.d/nginx.sources 2>/dev/null || true
         
         CPU_CORES=$(grep -c "processor" /proc/cpuinfo)
         MAX_CLIENT=$((CPU_CORES * 1024))
@@ -746,6 +985,7 @@ http {
 
     # Custom Response Headers
     more_set_headers 'Server: GITHUB.COM';
+    more_set_headers 'X-Frame-Options           "SAMEORIGIN" always';
     more_set_headers 'X-Content-Type-Options    "nosniff" always';
     more_set_headers 'X-XSS-Protection          "1; mode=block" always';
     more_set_headers 'Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always';
@@ -759,38 +999,49 @@ http {
     include /etc/nginx/extra/brotli.conf;
     include /etc/nginx/extra/ssl.conf;
     include /etc/nginx/extra/cloudflare.conf;
+    include /etc/nginx/extra/trusted_proxy*.conf;
     include /etc/nginx/web_apps.conf;
     include /etc/nginx/conf.d/*.conf;
     include /etc/nginx/redirect/*.conf;
 }
 EONGINXCONF
+    fi
 
 fi
 
 if [ ! -d "/usr/local/apache2/htdocs/tcpdf/image" ]; then
     mkdir -p /usr/local/apache2/htdocs/tcpdf/image
-    chown -R nginx. /usr/local/apache2/htdocs/tcpdf/image
+    id -u nginx >/dev/null 2>&1 && chown -R nginx. /usr/local/apache2/htdocs/tcpdf/image
 fi
 
 if [ ! -d "/var/www/tcpdf/images" ]; then
     mkdir -p /var/www/tcpdf/images
-    chown -R nginx. /var/www/tcpdf/images
+    id -u nginx >/dev/null 2>&1 && chown -R nginx. /var/www/tcpdf/images
 fi
 
-PHP1_VERSION=$(grep -w "php1_version" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
-PHP2_VERSION=$(grep -w "php2_version" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
-
-sed -i "/open_basedir/d" /etc/php/${PHP1_VERSION}/fpm/pool.d/www.conf
-echo "php_admin_value[open_basedir] = /usr/share/nginx/:/tmp/:/var/tmp/:/dev/urandom:/usr/share/php/:/dev/shm:/var/lib/php/sessions/:/usr/share/doc:/var/www/:/usr/local/apache2/htdocs/" >> /etc/php/${PHP1_VERSION}/fpm/pool.d/www.conf
-
-if [ -f "/etc/php/${PHP2_VERSION}/fpm/pool.d/www.conf" ]; then
-    sed -i "/open_basedir/d" /etc/php/${PHP2_VERSION}/fpm/pool.d/www.conf
-    echo "php_admin_value[open_basedir] = /usr/share/nginx/:/tmp/:/var/tmp/:/dev/urandom:/usr/share/php/:/dev/shm:/var/lib/php/sessions/:/usr/share/doc:/var/www/:/usr/local/apache2/htdocs/" >> /etc/php/${PHP2_VERSION}/fpm/pool.d/www.conf
+PHP1_VERSION=""
+PHP2_VERSION=""
+if [ -f "/var/hostvn/.hostvn.conf" ]; then
+    PHP1_VERSION=$(grep -w "php1_version" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
+    PHP2_VERSION=$(grep -w "php2_version" "/var/hostvn/.hostvn.conf" | cut -f2 -d'=')
 fi
 
-check_static=$(grep -w "#add_header" "/etc/nginx/extra/staticfiles.conf")
-if [ -z "$check_static" ]; then
-    cat > "/etc/nginx/extra/staticfiles.conf" <<EOSTATICFILES
+if [ -n "${PHP1_VERSION}" ] && [ -f "/etc/php/${PHP1_VERSION}/fpm/pool.d/www.conf" ]; then
+    sed -i "/open_basedir/d" "/etc/php/${PHP1_VERSION}/fpm/pool.d/www.conf"
+    echo "php_admin_value[open_basedir] = /usr/share/nginx/:/tmp/:/var/tmp/:/dev/urandom:/usr/share/php/:/dev/shm:/var/lib/php/sessions/:/usr/share/doc:/var/www/:/usr/local/apache2/htdocs/" >> "/etc/php/${PHP1_VERSION}/fpm/pool.d/www.conf"
+fi
+
+if [ -n "${PHP2_VERSION}" ] && [ -f "/etc/php/${PHP2_VERSION}/fpm/pool.d/www.conf" ]; then
+    sed -i "/open_basedir/d" "/etc/php/${PHP2_VERSION}/fpm/pool.d/www.conf"
+    echo "php_admin_value[open_basedir] = /usr/share/nginx/:/tmp/:/var/tmp/:/dev/urandom:/usr/share/php/:/dev/shm:/var/lib/php/sessions/:/usr/share/doc:/var/www/:/usr/local/apache2/htdocs/" >> "/etc/php/${PHP2_VERSION}/fpm/pool.d/www.conf"
+fi
+
+if [ -d /etc/nginx ]; then
+    mkdir -p /etc/nginx/extra
+    check_static=""
+    [ -f "/etc/nginx/extra/staticfiles.conf" ] && check_static=$(grep -w "#add_header" "/etc/nginx/extra/staticfiles.conf")
+    if [ -z "${check_static}" ]; then
+        cat > "/etc/nginx/extra/staticfiles.conf" <<EOSTATICFILES
 location = /favicon.ico { allow all; log_not_found off; access_log off; }
 location = /robots.txt { allow all; log_not_found off; access_log off; }
 location ~* \.(gif|jpg|jpeg|png|ico|webp)\$ {
@@ -835,16 +1086,11 @@ location ~* \.(eot|svg|ttf|woff|woff2)\$ {
     break;
 }
 EOSTATICFILES
-fi
+    fi
 
-if [[ ! -f /etc/nginx/extra/rocket_nginx.conf && -f /var/hostvn/menu/template/rocket_nginx.conf ]]; then
-    cp /var/hostvn/menu/template/rocket_nginx.conf /etc/nginx/extra/rocket_nginx.conf
-fi
-
-if nginx -t; then
-    systemctl reload php"${PHP1_VERSION}"-fpm
-    systemctl reload php"${PHP2_VERSION}"-fpm
-    systemctl restart nginx
+    if [[ ! -f /etc/nginx/extra/rocket_nginx.conf && -f /var/hostvn/menu/template/rocket_nginx.conf ]]; then
+        cp /var/hostvn/menu/template/rocket_nginx.conf /etc/nginx/extra/rocket_nginx.conf
+    fi
 fi
 
 if [ -f /var/hostvn/telegram/servicesNotify.sh ]; then
@@ -911,12 +1157,22 @@ END
     fi
 fi
 
+utf8mb4_unicode_ci=""
 if [ -f "/etc/mysql/my.cnf" ]; then
     utf8mb4_unicode_ci=$(grep -w "utf8mb4_unicode_ci" "/etc/mysql/my.cnf")
-fi
 
-if [ -z "$utf8mb4_unicode_ci" ]; then
+    if [ -z "${utf8mb4_unicode_ci}" ]; then
     mariadb_calculation
+    db_bind_line="#bind-address=127.0.0.1"
+    if grep -qE '^[[:space:]]*bind-address[[:space:]]*=' /etc/mysql/my.cnf 2>/dev/null; then
+        db_bind_line=$(grep -m1 -E '^[[:space:]]*bind-address[[:space:]]*=' /etc/mysql/my.cnf)
+    fi
+    db_native_aio_line=""
+    if grep -qE '^[[:space:]]*innodb_use_native_aio[[:space:]]*=' /etc/mysql/my.cnf 2>/dev/null; then
+        db_native_aio_line=$(grep -m1 -E '^[[:space:]]*innodb_use_native_aio[[:space:]]*=' /etc/mysql/my.cnf)
+    elif command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container >/dev/null 2>&1; then
+        db_native_aio_line="innodb_use_native_aio = 0"
+    fi
     cat >"/etc/mysql/my.cnf" <<EOmy_cnf
 [client]
 port = 3306
@@ -937,7 +1193,7 @@ character-set-server = utf8mb4
 datadir=/var/lib/mysql
 socket = /run/mysqld/mysqld.sock
 
-#bind-address=127.0.0.1
+${db_bind_line}
 
 tmpdir=/tmp
 
@@ -1091,35 +1347,36 @@ innodb_online_alter_log_max_size=128M
 query_cache_strip_comments=0
 log_slow_filter =admin,filesort,filesort_on_disk,full_join,full_scan,query_cache,query_cache_miss,tmp_table,tmp_table_on_disk
 EOmy_cnf
-    service mariadb restart
+    if [ -n "${db_native_aio_line}" ]; then
+        sed -i "/# innodb settings/a ${db_native_aio_line}" /etc/mysql/my.cnf
+    fi
+    _safe_restart_mariadb || UPDATE_FAILED=1
+    fi
 fi
 
 # SSL Renew cronjob
-ssl_cron_exists=$(crontab -l | grep -w 'acme.sh')
+ssl_cron_exists=$(crontab -l 2>/dev/null | grep -w 'acme.sh')
 if [ -n "${ssl_cron_exists}" ]; then
-    crontab -u root -l | grep -v "acme.sh" | crontab -u root -
+    crontab -u root -l 2>/dev/null | grep -v "acme.sh" | crontab -u root -
 fi
 
-ssl_cron_exists=$(crontab -l | grep -w 'acme.sh')
+ssl_cron_exists=$(crontab -l 2>/dev/null | grep -w 'acme.sh')
 if [ -z "${ssl_cron_exists}" ]; then
-    crontab -l >auto_ssl
-    echo "0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" >/dev/null 2>&1" >>auto_ssl
-    crontab auto_ssl
-    rm -rf auto_ssl
+    crontab -l 2>/dev/null > "${BAK_DIR}/auto_ssl" || true
+    echo "0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" >/dev/null 2>&1" >> "${BAK_DIR}/auto_ssl"
+    crontab "${BAK_DIR}/auto_ssl"
+    rm -f "${BAK_DIR}/auto_ssl"
 fi
 
-systemctl restart php"${php1_version}"-fpm
-if [ -n "${php2_version}" ]; then
-    systemctl restart php"${php2_version}"-fpm
-fi
-
-# Fix CF config
-cf_cron_exists=$(crontab -l | grep -w 'updateCloudflareRangeIP')
+# Fix CF config (khong ghi de neu dang chay Cloudflare Tunnel de giu nguyen CF-Connecting-IP)
+cf_cron_exists=$(crontab -l 2>/dev/null | grep -w 'updateCloudflareRangeIP')
 if [ -n "${cf_cron_exists}" ]; then
-    crontab -u root -l | grep -v "updateCloudflareRangeIP" | crontab -u root -
+    crontab -u root -l 2>/dev/null | grep -v "updateCloudflareRangeIP" | crontab -u root -
 fi
 
-cat > "/etc/nginx/extra/cloudflare.conf" << END
+if [ -d /etc/nginx ] && ! grep -qw 'network_mode=tunnel' /var/hostvn/.hostvn.conf 2>/dev/null; then
+    mkdir -p /etc/nginx/extra
+    cat > "/etc/nginx/extra/cloudflare.conf" << END
 real_ip_header X-Forwarded-For;
 set_real_ip_from 173.245.48.0/20;
 set_real_ip_from 103.21.244.0/22;
@@ -1144,11 +1401,27 @@ set_real_ip_from 2405:8100::/32;
 set_real_ip_from 2a06:98c0::/29;
 set_real_ip_from 2c0f:f248::/32;
 END
+fi
 
-systemctl reload nginx
+# Kiem tra cu phap va reload an toan (tu dong rollback neu loi)
+_safe_reload_php || UPDATE_FAILED=1
+_safe_reload_nginx || UPDATE_FAILED=1
 
-# Update WP-CLI
-rm -rf /usr/local/bin/wp
-curl -O https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
-mv wp-cli.phar wp && chmod +x wp
-mv wp /usr/local/bin/
+# Update WP-CLI an toan (chi thay binary khi tai thanh cong)
+if curl -fsSL --max-time 30 -o "${BAK_DIR}/wp-cli.phar" https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && [ -s "${BAK_DIR}/wp-cli.phar" ]; then
+    chmod +x "${BAK_DIR}/wp-cli.phar"
+    mv -f "${BAK_DIR}/wp-cli.phar" /usr/local/bin/wp
+fi
+
+# Restart Telegram Bot (neu dang chay) — kiem tra py_compile truoc khi restart
+if systemctl is-active hostvn-telegram-bot >/dev/null 2>&1; then
+    if [ -x /usr/local/bin/hostvn-bot ]; then
+        /usr/local/bin/hostvn-bot restart || UPDATE_FAILED=1
+    elif [ -x /usr/bin/hostvn-bot ]; then
+        /usr/bin/hostvn-bot restart || UPDATE_FAILED=1
+    else
+        systemctl restart hostvn-telegram-bot || UPDATE_FAILED=1
+    fi
+fi
+
+exit "${UPDATE_FAILED}"

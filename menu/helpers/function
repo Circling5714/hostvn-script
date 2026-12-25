@@ -10,8 +10,8 @@
 #  Please do not copy under any circumstance for commercial reason!  #
 ######################################################################
 
-source /var/hostvn/.hostvn.conf
-source /var/hostvn/menu/validate/rule
+[ -f /var/hostvn/.hostvn.conf ] && source /var/hostvn/.hostvn.conf
+[ -f /var/hostvn/menu/validate/rule ] && source /var/hostvn/menu/validate/rule
 
 _cd_dir(){
     cd "$1" || exit
@@ -73,31 +73,383 @@ _select_domain(){
 
 _select_wordpress_website(){
     domain=""
+    local prev_pwd="${PWD}" entry_domain d u
+    local -a domains=()
     #https://www.cyberciti.biz/faq/linux-unix-shell-check-if-directory-empty/
-    if [[ "$(ls -A "${USER_DIR}")" ]]; then
-        echo "${LIST_DOMAIN}"
-        domains=()
-        _cd_dir "${USER_DIR}"
+    if [[ -d "${USER_DIR}" && -n "$(ls -A "${USER_DIR}")" ]]; then
+        if ! cd "${USER_DIR}"; then
+            ALERT=$(printf "${RED}%s${NC}\n" "Khong ton tai website nao su dung WordPress tren VPS.")
+            return
+        fi
         #https://stackoverflow.com/a/2437466
         #https://stackoverflow.com/a/1951523
         #https://stackoverflow.com/a/46882842
         for entry_domain in .*.conf; do
-            domain=${entry_domain/.}
-            domain=${domain//.conf}
-            user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-            if [[ -d "/home/${user}/${domain}/public_html/wp-content" ]]; then
-                domains+=("${domain}")
+            [ -f "${entry_domain}" ] || continue
+            d="${entry_domain#.}"
+            d="${d%.conf}"
+            u=$(grep -w "username" "${USER_DIR}/.${d}.conf" | cut -f2 -d'=')
+            if [[ -n "${u}" && -d "/home/${u}/${d}/public_html/wp-content" ]]; then
+                domains+=("${d}")
             fi
         done
+        cd "${prev_pwd}" || true
+        domain=""
+        if [ "${#domains[@]}" -eq 0 ]; then
+            ALERT=$(printf "${RED}%s${NC}\n" "Khong ton tai website nao su dung WordPress tren VPS.")
+            return
+        fi
+        echo "${LIST_DOMAIN}"
         PS3="${INPUT_SELECT} [0 = Thoat]: "
         select opt_domain in "${domains[@]}"
         do
             domain=$opt_domain
             break
-        done
+        done || exit 0
     else
         ALERT=$(printf "${RED}%s${NC}\n" "Khong ton tai website nao su dung WordPress tren VPS.")
     fi
+}
+
+valid_backup_date(){
+    [[ "${1:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(_[0-9]{6}(_[0-9]+)?)?$ ]]
+}
+
+BK_DB_AUTH=()
+BK_DB_AUTH_FILE=""
+BK_DB_CLIENT=""
+BK_DB_DUMP=""
+
+_bk_db_auth_cleanup(){
+    if [[ -n "${BK_DB_AUTH_FILE:-}" ]]; then
+        rm -f "${BK_DB_AUTH_FILE}"
+    fi
+    BK_DB_AUTH_FILE=""
+    BK_DB_AUTH=()
+}
+
+_bk_db_auth_init(){
+    _bk_db_auth_cleanup
+
+    BK_DB_CLIENT=""
+    if command -v mariadb >/dev/null 2>&1; then
+        BK_DB_CLIENT="mariadb"
+    elif command -v mysql >/dev/null 2>&1; then
+        BK_DB_CLIENT="mysql"
+    fi
+
+    BK_DB_DUMP=""
+    if command -v mariadb-dump >/dev/null 2>&1; then
+        BK_DB_DUMP="mariadb-dump"
+    elif command -v mysqldump >/dev/null 2>&1; then
+        BK_DB_DUMP="mysqldump"
+    fi
+
+    if [[ -n "${BK_DB_CLIENT}" ]] && "${BK_DB_CLIENT}" -e "SELECT 1;" >/dev/null 2>&1; then
+        BK_DB_AUTH=()
+        return 0
+    fi
+
+    local pwd_val="${mysql_pwd:-}"
+    if [[ -z "${pwd_val}" && -f /var/hostvn/.hostvn.conf ]]; then
+        pwd_val=$(grep -m1 -w "mysql_pwd" /var/hostvn/.hostvn.conf 2>/dev/null | cut -f2- -d'=')
+    fi
+    if [[ -z "${pwd_val}" ]]; then
+        printf '%s\n' "${RED}Khong the ket noi MariaDB/MySQL (khong co unix_socket hoac mysql_pwd).${NC}"
+        return 1
+    fi
+
+    local tmp_cnf
+    tmp_cnf=$(umask 077 && mktemp /tmp/hostvn_mycnf.XXXXXX) || return 1
+    if ! chmod 600 "${tmp_cnf}"; then
+        rm -f "${tmp_cnf}"
+        return 1
+    fi
+    local esc_pwd="${pwd_val//\\/\\\\}"
+    esc_pwd="${esc_pwd//\"/\\\"}"
+    if ! printf '[client]\nuser=admin\npassword="%s"\n' "${esc_pwd}" > "${tmp_cnf}"; then
+        rm -f "${tmp_cnf}"
+        return 1
+    fi
+    BK_DB_AUTH_FILE="${tmp_cnf}"
+    BK_DB_AUTH=("--defaults-extra-file=${BK_DB_AUTH_FILE}")
+    return 0
+}
+
+_bk_backup_source(){
+    local user="$1" domain="$2" bak_dir="$3"
+    if [[ -z "${user}" || ! "${user}" =~ ^[a-zA-Z0-9._-]+$ || "${user}" == "." || "${user}" == ".." ]]; then
+        printf '%s\n' "${RED}Username khong hop le de backup.${NC}"
+        return 1
+    fi
+    if [[ -z "${domain}" || ! "${domain}" =~ ^[a-zA-Z0-9.-]+$ || "${domain}" == *..* || "${domain}" == .* || "${domain}" == *. ]]; then
+        printf '%s\n' "${RED}Ten mien khong hop le de backup.${NC}"
+        return 1
+    fi
+    if [[ -z "${bak_dir}" ]]; then
+        printf '%s\n' "${RED}Thieu thu muc luu backup.${NC}"
+        return 1
+    fi
+
+    local site_root="/home/${user}/${domain}"
+    if [[ ! -d "${site_root}/public_html" ]]; then
+        printf '%s\n' "${RED}Khong tim thay thu muc ${site_root}/public_html.${NC}"
+        return 1
+    fi
+    if ! mkdir -p "${bak_dir}"; then
+        printf '%s\n' "${RED}Khong the tao thu muc backup ${bak_dir}.${NC}"
+        return 1
+    fi
+
+    local copied_wp_config=0
+    if [[ -f "${site_root}/wp-config.php" && ! -f "${site_root}/public_html/wp-config.php" ]]; then
+        if ! cp "${site_root}/wp-config.php" "${site_root}/public_html/wp-config.php"; then
+            printf '%s\n' "${RED}Khong the sao chep wp-config.php de backup.${NC}"
+            return 1
+        fi
+        copied_wp_config=1
+    fi
+
+    local -a tar_excludes=()
+    if [[ -d "${site_root}/public_html/storage" ]]; then
+        tar_excludes=(--exclude "public_html/storage/framework/cache" --exclude "public_html/storage/framework/view")
+    else
+        tar_excludes=(--exclude "public_html/wp-content/cache")
+    fi
+
+    local tmp="${bak_dir}/${domain}.tar.gz.tmp.$$"
+    local dst="${bak_dir}/${domain}.tar.gz"
+    rm -f "${tmp}"
+    tar -C "${site_root}" "${tar_excludes[@]}" -czf "${tmp}" public_html
+    local tar_rc=$?
+
+    if [[ ${copied_wp_config} -eq 1 ]]; then
+        rm -f "${site_root}/public_html/wp-config.php"
+    fi
+
+    if [[ "${tar_rc}" -ge 2 || ! -s "${tmp}" ]] || ! tar -tzf "${tmp}" >/dev/null 2>&1; then
+        rm -f "${tmp}"
+        printf '%s\n' "${RED}Backup ma nguon website ${domain} that bai (tar exit ${tar_rc}).${NC}"
+        return 1
+    fi
+    if ! chmod 600 "${tmp}" || ! mv -f "${tmp}" "${dst}"; then
+        rm -f "${tmp}"
+        printf '%s\n' "${RED}Khong the luu file backup ma nguon website ${domain}.${NC}"
+        return 1
+    fi
+    return 0
+}
+
+_bk_backup_db(){
+    local db_name="$1" bak_dir="$2"
+    if [[ -z "${db_name}" || ! "${db_name}" =~ ^[a-zA-Z0-9._-]+$ || "${db_name}" == "." || "${db_name}" == ".." ]]; then
+        printf '%s\n' "${RED}Ten database khong hop le de backup.${NC}"
+        return 1
+    fi
+    if [[ -z "${bak_dir}" ]]; then
+        printf '%s\n' "${RED}Thieu thu muc luu backup database.${NC}"
+        return 1
+    fi
+    if ! mkdir -p "${bak_dir}"; then
+        printf '%s\n' "${RED}Khong the tao thu muc backup ${bak_dir}.${NC}"
+        return 1
+    fi
+
+    if ! _bk_db_auth_init; then
+        _bk_db_auth_cleanup
+        return 1
+    fi
+    if [[ -z "${BK_DB_DUMP}" ]]; then
+        _bk_db_auth_cleanup
+        printf '%s\n' "${RED}Khong tim thay mariadb-dump hoac mysqldump.${NC}"
+        return 1
+    fi
+
+    local tmp="${bak_dir}/${db_name}.sql.gz.tmp.$$"
+    local dst="${bak_dir}/${db_name}.sql.gz"
+    rm -f "${tmp}"
+    "${BK_DB_DUMP}" "${BK_DB_AUTH[@]}" --single-transaction --routines --triggers --events "${db_name}" | gzip -c > "${tmp}"
+    local -a ps=("${PIPESTATUS[@]}")
+    _bk_db_auth_cleanup
+
+    local db_size=0
+    [[ -f "${tmp}" ]] && db_size=$(stat -c%s "${tmp}" 2>/dev/null || echo 0)
+    if [[ "${ps[0]:-1}" -ne 0 || "${ps[1]:-1}" -ne 0 || "${db_size}" -le 20 ]] || ! gzip -t "${tmp}" >/dev/null 2>&1; then
+        rm -f "${tmp}"
+        printf '%s\n' "${RED}Backup database ${db_name} that bai.${NC}"
+        return 1
+    fi
+    if ! chmod 600 "${tmp}" || ! mv -f "${tmp}" "${dst}"; then
+        rm -f "${tmp}"
+        printf '%s\n' "${RED}Khong the luu file backup database ${db_name}.${NC}"
+        return 1
+    fi
+    return 0
+}
+
+_bk_db_import(){
+    local db_name="$1" sql_file="$2"
+    if [[ -z "${db_name}" || ! "${db_name}" =~ ^[a-zA-Z0-9._-]+$ || "${db_name}" == "." || "${db_name}" == ".." ]]; then
+        printf '%s\n' "${RED}Ten database khong hop le de import.${NC}"
+        return 1
+    fi
+    if [[ ! -f "${sql_file}" || ! -s "${sql_file}" ]]; then
+        printf '%s\n' "${RED}File SQL khong ton tai hoac rong: ${sql_file}.${NC}"
+        return 1
+    fi
+
+    if ! _bk_db_auth_init; then
+        _bk_db_auth_cleanup
+        return 1
+    fi
+    if [[ -z "${BK_DB_CLIENT}" ]]; then
+        _bk_db_auth_cleanup
+        printf '%s\n' "${RED}Khong tim thay mariadb hoac mysql client.${NC}"
+        return 1
+    fi
+
+    if [[ "${sql_file}" == *.sql.gz ]]; then
+        gunzip -c "${sql_file}" | "${BK_DB_CLIENT}" "${BK_DB_AUTH[@]}" "${db_name}"
+        local -a ps=("${PIPESTATUS[@]}")
+        _bk_db_auth_cleanup
+        if [[ "${ps[0]:-1}" -ne 0 || "${ps[1]:-1}" -ne 0 ]]; then
+            printf '%s\n' "${RED}Import database ${db_name} that bai.${NC}"
+            return 1
+        fi
+    else
+        local imp_rc=0
+        "${BK_DB_CLIENT}" "${BK_DB_AUTH[@]}" "${db_name}" < "${sql_file}" || imp_rc=$?
+        _bk_db_auth_cleanup
+        if [[ ${imp_rc} -ne 0 ]]; then
+            printf '%s\n' "${RED}Import database ${db_name} that bai.${NC}"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+_select_local_backup_by_domain(){
+    domain=""
+    date=""
+
+    local d_path d_base dom_path dom_base
+    local -a all_domains=() filtered_domains=() domain_dates=()
+
+    if [[ -d /home/backup ]]; then
+        for d_path in /home/backup/*/; do
+            [[ -d "${d_path}" ]] || continue
+            d_base=$(basename "${d_path}")
+            valid_backup_date "${d_base}" || continue
+            for dom_path in "${d_path}"*/; do
+                [[ -d "${dom_path}" ]] || continue
+                dom_base=$(basename "${dom_path}")
+                if [[ ! "${dom_base}" =~ ^[a-zA-Z0-9.-]+$ || "${dom_base}" == *..* || "${dom_base}" == .* || "${dom_base}" == *. ]]; then
+                    continue
+                fi
+                if [[ -n "$(ls -A "${dom_path}" 2>/dev/null)" ]]; then
+                    all_domains+=("${dom_base}")
+                fi
+            done
+        done
+    fi
+
+    if [[ ${#all_domains[@]} -gt 0 ]]; then
+        mapfile -t all_domains < <(printf '%s\n' "${all_domains[@]}" | sort -u)
+    fi
+    if [[ ${#all_domains[@]} -eq 0 ]]; then
+        printf '%s\n' "${RED}Khong tim thay ban backup local nao trong /home/backup.${NC}"
+        return 1
+    fi
+
+    local kw=""
+    printf 'Tim thay %d ten mien co backup local.\n' "${#all_domains[@]}"
+    read -r -p "Nhap tu khoa loc ten mien [Enter = hien tat ca]: " kw || exit 0
+    if [[ -n "${kw}" ]]; then
+        local dm kw_lc dm_lc
+        kw_lc="${kw,,}"
+        for dm in "${all_domains[@]}"; do
+            dm_lc="${dm,,}"
+            if [[ "${dm_lc}" == *"${kw_lc}"* ]]; then
+                filtered_domains+=("${dm}")
+            fi
+        done
+        if [[ ${#filtered_domains[@]} -eq 0 ]]; then
+            printf '%s\n' "${RED}Khong co ten mien nao khop tu khoa '${kw}'.${NC}"
+            return 1
+        fi
+    else
+        filtered_domains=("${all_domains[@]}")
+    fi
+
+    echo "Chon ten mien muon khoi phuc:"
+    PS3="Nhap lua chon cua ban [0 = Thoat]: "
+    local opt_dom=""
+    select opt_dom in "${filtered_domains[@]}"; do
+        if [[ "${REPLY}" == "0" ]]; then
+            domain=""
+            return 0
+        fi
+        if [[ -n "${opt_dom}" ]]; then
+            domain="${opt_dom}"
+            break
+        fi
+        printf '%s\n' "${RED}${WRONG_OPTION:-Lua chon khong hop le.}${NC}"
+    done || exit 0
+    [[ -z "${domain}" ]] && return 0
+
+    for d_path in /home/backup/*/; do
+        [[ -d "${d_path}" ]] || continue
+        d_base=$(basename "${d_path}")
+        valid_backup_date "${d_base}" || continue
+        if [[ -d "${d_path}${domain}" && -n "$(ls -A "${d_path}${domain}" 2>/dev/null)" ]]; then
+            domain_dates+=("${d_base}")
+        fi
+    done
+    if [[ ${#domain_dates[@]} -gt 0 ]]; then
+        mapfile -t domain_dates < <(printf '%s\n' "${domain_dates[@]}" | sort -ru)
+    fi
+    if [[ ${#domain_dates[@]} -eq 0 ]]; then
+        printf '%s\n' "${RED}Khong tim thay ban backup nao cua ten mien ${domain}.${NC}"
+        domain=""
+        return 1
+    fi
+
+    echo "Chon ngay backup cua ten mien ${domain}:"
+    PS3="Nhap lua chon cua ban [0 = Thoat]: "
+    local opt_date=""
+    select opt_date in "${domain_dates[@]}"; do
+        if [[ "${REPLY}" == "0" ]]; then
+            date=""
+            return 0
+        fi
+        if [[ -n "${opt_date}" ]]; then
+            date="${opt_date}"
+            break
+        fi
+        printf '%s\n' "${RED}${WRONG_OPTION:-Lua chon khong hop le.}${NC}"
+    done || exit 0
+    [[ -z "${date}" ]] && return 0
+    return 0
+}
+
+_wp_backup_site(){
+    local user="$1" domain="$2" db_name="$3"
+    local bdate="${CURRENT_DATE:-$(date +%Y-%m-%d)}"
+
+    if ! valid_backup_date "${bdate}"; then
+        printf '%s\n' "${RED}Ngay backup khong hop le.${NC}"
+        return 1
+    fi
+    if [[ -z "${domain}" || ! "${domain}" =~ ^[a-zA-Z0-9.-]+$ || "${domain}" == *..* || "${domain}" == .* || "${domain}" == *. ]]; then
+        printf '%s\n' "${RED}Ten mien khong hop le de backup.${NC}"
+        return 1
+    fi
+
+    local bak_dir="/home/backup/${bdate}/${domain}"
+    mkdir -p /home/backup "${bak_dir}" || return 1
+    chmod 700 /home/backup "${bak_dir}" || return 1
+
+    _bk_backup_source "${user}" "${domain}" "${bak_dir}" && _bk_backup_db "${db_name}" "${bak_dir}"
 }
 
 # Select Source
@@ -216,7 +568,7 @@ _wp_auto_install_info(){
     while true
     do
         echo "Username khong chua ky tu dac biet va dai 5 ky tu tro len."
-        read -r -p "${INPUT_WP_ADMIN}" admin_user
+        read -r -p "${INPUT_WP_ADMIN}" admin_user || exit 0
         LEN=${#admin_user}
         echo
         if validate_user "${admin_user}" && [[ $LEN -ge 5 ]] && [ "${admin_user}" != "admin" ] ; then
@@ -234,7 +586,7 @@ _wp_auto_install_info(){
 
     while true
     do
-        read -r -p "${INPUT_EMAIL}" admin_email
+        read -r -p "${INPUT_EMAIL}" admin_email || exit 0
         echo
         if [[ "${admin_email}" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,4}$ ]]; then
             break
@@ -289,12 +641,184 @@ _select_remote(){
 #    done
 }
 
-_restart_service(){
-    systemctl restart nginx
-    systemctl restart php"${php1_version}"-fpm
-    if [ "${php2_release}" == "yes" ]; then
-        systemctl restart php"${php2_version}"-fpm
+_NGINX_BAK_DIR=""
+_NGINX_BAK_MANIFEST=""
+_NGINX_BAK_SEQ=0
+
+_nginx_bak_valid_target(){
+    local target="$1"
+    local dot_re='(^|/)\.\.?(/|$)'
+    [ -n "${target}" ] || return 1
+    [[ "${target}" == *$'\t'* || "${target}" == *$'\n'* || "${target}" == *$'\r'* ]] && return 1
+    [[ "${target}" == *'*'* || "${target}" == *'?'* ]] && return 1
+    [[ "${target}" == /* ]] || return 1
+    while [[ "${target}" == *//* ]]; do
+        target="${target//\/\//\/}"
+    done
+    while [[ "${target}" == */ && "${target}" != "/" ]]; do
+        target="${target%/}"
+    done
+    case "${target}" in
+        ""|"/"|"/etc"|"/etc/nginx"|"/etc/nginx/conf.d"|"/etc/nginx/ssl"|"/etc/nginx/php"|"/etc/nginx/extra"|"/etc/nginx/alias"|"/etc/nginx/redirect"|"."|"..") return 1 ;;
+    esac
+    [[ "${target}" =~ ${dot_re} ]] && return 1
+    return 0
+}
+
+nginx_bak_begin(){
+    if [[ -n "${_NGINX_BAK_DIR}" && "${_NGINX_BAK_DIR}" == /tmp/hostvn_nginx_bak.* && -d "${_NGINX_BAK_DIR}" ]]; then
+        rm -rf "${_NGINX_BAK_DIR:?}"
     fi
+    _NGINX_BAK_DIR=$(mktemp -d /tmp/hostvn_nginx_bak.XXXXXX) || return 1
+    _NGINX_BAK_MANIFEST="${_NGINX_BAK_DIR}/manifest"
+    : > "${_NGINX_BAK_MANIFEST}" || return 1
+    _NGINX_BAK_SEQ=0
+}
+
+nginx_bak_track(){
+    if [ -z "${_NGINX_BAK_DIR}" ] || [ ! -d "${_NGINX_BAK_DIR}" ] || [ -z "${_NGINX_BAK_MANIFEST}" ] || [ ! -f "${_NGINX_BAK_MANIFEST}" ]; then
+        nginx_bak_begin || return 1
+    fi
+    local target bak_item
+    for target in "$@"; do
+        _nginx_bak_valid_target "${target}" || return 1
+        while [[ "${target}" == *//* ]]; do
+            target="${target//\/\//\/}"
+        done
+        while [[ "${target}" == */ && "${target}" != "/" ]]; do
+            target="${target%/}"
+        done
+        if TARGET="${target}" awk -F'\t' '$2 == ENVIRON["TARGET"] { found=1; exit } END { exit !found }' "${_NGINX_BAK_MANIFEST}"; then
+            continue
+        fi
+        if [ -e "${target}" ] || [ -L "${target}" ]; then
+            _NGINX_BAK_SEQ=$((_NGINX_BAK_SEQ + 1))
+            bak_item="${_NGINX_BAK_DIR}/item_${_NGINX_BAK_SEQ}"
+            cp -a "${target}" "${bak_item}" || return 1
+            printf 'E\t%s\t%s\n' "${target}" "${bak_item}" >> "${_NGINX_BAK_MANIFEST}" || return 1
+        else
+            printf 'A\t%s\t\n' "${target}" >> "${_NGINX_BAK_MANIFEST}" || return 1
+        fi
+    done
+    return 0
+}
+
+nginx_bak_commit(){
+    if [[ -n "${_NGINX_BAK_DIR}" && "${_NGINX_BAK_DIR}" == /tmp/hostvn_nginx_bak.* && -d "${_NGINX_BAK_DIR}" ]]; then
+        rm -rf "${_NGINX_BAK_DIR:?}"
+    fi
+    _NGINX_BAK_DIR=""
+    _NGINX_BAK_MANIFEST=""
+    _NGINX_BAK_SEQ=0
+}
+
+nginx_bak_rollback(){
+    if [ -z "${_NGINX_BAK_MANIFEST}" ] || [ ! -f "${_NGINX_BAK_MANIFEST}" ]; then
+        return 0
+    fi
+    local kind target bak_item rc=0
+    while IFS=$'\t' read -r kind target bak_item; do
+        [ "${kind}" = "A" ] || continue
+        _nginx_bak_valid_target "${target}" || { rc=1; continue; }
+        rm -rf "${target:?}" || rc=1
+    done < "${_NGINX_BAK_MANIFEST}"
+
+    while IFS=$'\t' read -r kind target bak_item; do
+        [ "${kind}" = "E" ] || continue
+        _nginx_bak_valid_target "${target}" || { rc=1; continue; }
+        if [ -e "${bak_item}" ] || [ -L "${bak_item}" ]; then
+            mkdir -p "$(dirname "${target}")" || { rc=1; continue; }
+            rm -rf "${target:?}" || { rc=1; continue; }
+            cp -a "${bak_item}" "${target}" || rc=1
+        else
+            rc=1
+        fi
+    done < "${_NGINX_BAK_MANIFEST}"
+
+    if [ "${rc}" -ne 0 ]; then
+        printf 'HOSTVN_NGINX_ROLLBACK_FAILED: Khoi phuc that bai. Ban sao luu van duoc giu tai: %s\n' "${_NGINX_BAK_DIR}"
+        # Giu nguyen thu muc sao luu tren dia: bo tham chieu de nginx_bak_begin sau do khong xoa mat
+        _NGINX_BAK_DIR=""
+        _NGINX_BAK_MANIFEST=""
+        _NGINX_BAK_SEQ=0
+        return 1
+    fi
+    nginx_bak_commit
+    return 0
+}
+
+_restart_php_fpm(){
+    local php_rc=0
+    if [ -n "${php1_version:-}" ]; then
+        systemctl restart "php${php1_version}-fpm" || php_rc=1
+    fi
+    if [ "${php2_release:-}" = "yes" ] && [ -n "${php2_version:-}" ]; then
+        systemctl restart "php${php2_version}-fpm" || php_rc=1
+    fi
+    return "${php_rc}"
+}
+
+nginx_safe_reload(){
+    local mode="${1:-reload}"
+    local nginx_out rc=0
+
+    nginx_out=$(nginx -t 2>&1)
+    rc=$?
+    if [ "${rc}" -ne 0 ]; then
+        printf '%s\n' "${nginx_out}"
+        if [ -n "${_NGINX_BAK_DIR}" ]; then
+            if nginx_bak_rollback; then
+                printf '%s\n' "HOSTVN_NGINX_ROLLBACK: Cau hinh Nginx loi (nginx -t). Da tu dong khoi phuc ban sao luu."
+            fi
+        else
+            printf '%s\n' "HOSTVN_NGINX_ERROR: Cau hinh Nginx loi (nginx -t). Khong reload/restart Nginx."
+        fi
+        # Che do stack: PHP-FPM van phai duoc restart du Nginx loi (opcache/php.ini)
+        [ "${mode}" = "stack" ] && _restart_php_fpm
+        return 1
+    fi
+
+    if [ "${mode}" = "restart" ]; then
+        systemctl restart nginx
+        rc=$?
+    else
+        if systemctl is-active --quiet nginx 2>/dev/null; then
+            systemctl reload nginx
+            rc=$?
+        else
+            systemctl start nginx
+            rc=$?
+        fi
+    fi
+
+    if [ "${rc}" -ne 0 ]; then
+        if [ -n "${_NGINX_BAK_DIR}" ]; then
+            if nginx_bak_rollback; then
+                printf '%s\n' "HOSTVN_NGINX_ROLLBACK: Reload/restart Nginx that bai. Da tu dong khoi phuc ban sao luu."
+                # Dam bao Nginx song lai voi cau hinh cu
+                if nginx -t >/dev/null 2>&1; then
+                    systemctl is-active --quiet nginx 2>/dev/null || systemctl start nginx
+                fi
+            fi
+        else
+            printf '%s\n' "HOSTVN_NGINX_ERROR: Reload/restart Nginx that bai."
+        fi
+        return 1
+    fi
+
+    if [ "${mode}" = "stack" ]; then
+        if ! _restart_php_fpm; then
+            nginx_bak_commit
+            return 1
+        fi
+    fi
+
+    nginx_bak_commit
+    return 0
+}
+
+_restart_service(){
+    nginx_safe_reload stack
 }
 
 # --------------------------------------------------------------------------- #
@@ -379,6 +903,14 @@ backup_index_files() {
     grep "^${2}|${3}|" "$(_bk_index_file "$1")" 2>/dev/null | cut -d'|' -f3 | tr ',' '\n' | grep -v '^$'
 }
 
+backup_index_all_domains() {
+    cut -d'|' -f2 "$(_bk_index_file "$1")" 2>/dev/null | grep -v '^$' | sort -u
+}
+
+backup_index_domain_dates() {
+    awk -F'|' -v d="$2" '$2 == d && $1 != "" { print $1 }' "$(_bk_index_file "$1")" 2>/dev/null | sort -ru
+}
+
 # Remote co liet ke duoc theo prefix khong (mot lan cho moi phien)
 remote_can_list() {
     local remote="$1" base="$2"
@@ -399,17 +931,18 @@ remote_can_list() {
 #
 # Dat BACKUP_REMOTE_FOLDER = thu muc THUC TE da dung, de ghi so muc luc dung cho.
 _bk_remote_size() {
-    rclone lsjson "$1" 2>/dev/null | grep -o '"Size":[0-9]*' | head -1 | cut -d: -f2
+    rclone lsjson "$1" 2>/dev/null | grep -oE '"Size":[[:space:]]*[0-9]+' | head -1 | grep -oE '[0-9]+'
 }
 
 # Moi file trong bdir phai co tren remote va DUNG kich thuoc
+# Cau truc luu tru: <remote>:<IP>/<domain>/<ngay>/<file>
 _bk_verify() {
     local folder="$1" ff bb loc rem
     for ff in "${bdir}"/*; do
         [ -f "${ff}" ] || continue
         bb=$(basename "${ff}")
         loc=$(stat -c%s "${ff}")
-        rem=$(_bk_remote_size "${remote}:${IPADDRESS}/${folder}/${bdomain}/${bb}")
+        rem=$(_bk_remote_size "${remote}:${IPADDRESS}/${bdomain}/${folder}/${bb}")
         [ "${rem}" = "${loc}" ] || return 1
     done
     return 0
@@ -430,12 +963,12 @@ backup_upload_dir() {
     # khong ho tro liet ke theo prefix nen lsf luon tra ve rong.
     _bk_verify_empty "${bdate}" || BACKUP_REMOTE_FOLDER="${bdate}_$(date +%H%M%S)"
 
-    rclone copy "${bdir}" "${remote}:${IPADDRESS}/${BACKUP_REMOTE_FOLDER}/${bdomain}"         --bwlimit 30M >> /var/log/rclone.log 2>&1
+    rclone copy "${bdir}" "${remote}:${IPADDRESS}/${bdomain}/${BACKUP_REMOTE_FOLDER}"         --bwlimit 30M >> /var/log/rclone.log 2>&1
     _bk_verify "${BACKUP_REMOTE_FOLDER}" && return 0
 
     # Chua du -> thu mot thu muc moi tinh (duong dan chua tung dung luon nhan)
     BACKUP_REMOTE_FOLDER="${bdate}_$(date +%H%M%S)_$$"
-    rclone copy "${bdir}" "${remote}:${IPADDRESS}/${BACKUP_REMOTE_FOLDER}/${bdomain}"         --bwlimit 30M >> /var/log/rclone.log 2>&1
+    rclone copy "${bdir}" "${remote}:${IPADDRESS}/${bdomain}/${BACKUP_REMOTE_FOLDER}"         --bwlimit 30M >> /var/log/rclone.log 2>&1
     _bk_verify "${BACKUP_REMOTE_FOLDER}"
 }
 
@@ -445,7 +978,7 @@ _bk_verify_empty() {
     for ff in "${bdir}"/*; do
         [ -f "${ff}" ] || continue
         bb=$(basename "${ff}")
-        [ -n "$(_bk_remote_size "${remote}:${IPADDRESS}/${1}/${bdomain}/${bb}")" ] && return 1
+        [ -n "$(_bk_remote_size "${remote}:${IPADDRESS}/${bdomain}/${1}/${bb}")" ] && return 1
     done
     return 0
 }
@@ -482,4 +1015,49 @@ delete_cloud_remote() {
     fi
     rm -f "/var/hostvn/.backup_index.${name}"
     ! rclone listremotes 2>/dev/null | grep -qx "${name}:"
+}
+
+# Bao ton danh sach ignoreip nguoi dung da sua tay trong jail.local / defaults.conf
+# sang drop-in /etc/fail2ban/jail.d/zz-whitelist.local (nap sau cung, khong bi ghi de).
+# Chi chay mot lan khi chua co zz-whitelist.local de tranh nap lai IP da xoa qua menu.
+preserve_f2b_ignoreip() {
+    local wl="/etc/fail2ban/jail.d/zz-whitelist.local"
+    [ -f "${wl}" ] && return 0
+
+    local f line tok
+    local -a found=()
+    for f in /etc/fail2ban/jail.local /etc/fail2ban/jail.d/defaults.conf; do
+        [ -f "${f}" ] || continue
+        while IFS= read -r line; do
+            line=$(printf '%s' "${line}" | sed 's/#.*//' | cut -d'=' -f2- | tr ',' ' ')
+            local -a toks=()
+            read -ra toks <<< "${line}"
+            for tok in "${toks[@]}"; do
+                case "${tok}" in
+                    ""|127.0.0.1|127.0.0.1/8|::1) continue ;;
+                    *) found+=("${tok}") ;;
+                esac
+            done
+        done < <(grep -E '^[[:space:]]*ignoreip[[:space:]]*=' "${f}" 2>/dev/null)
+    done
+
+    [ ${#found[@]} -eq 0 ] && return 0
+
+    local -a uniq=()
+    mapfile -t uniq < <(printf '%s\n' "${found[@]}" | awk '!seen[$0]++')
+    [ ${#uniq[@]} -eq 0 ] && return 0
+
+    mkdir -p /etc/fail2ban/jail.d
+    cat > "${wl}" <<END
+# HostVN Firewall Whitelist - tu dong bao ton tu cau hinh ignoreip cu
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1 ${uniq[*]}
+END
+    chmod 644 "${wl}"
+
+    if command -v fail2ban-client >/dev/null 2>&1 && ! fail2ban-client -t >/dev/null 2>&1; then
+        rm -f "${wl}"
+        return 1
+    fi
+    return 0
 }

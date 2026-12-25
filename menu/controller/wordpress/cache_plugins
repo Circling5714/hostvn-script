@@ -94,86 +94,92 @@ _set_cache_config() {
 _added_cache_config() {
     check_php_cache=$(grep -w "php_cache.conf" "${VHOST_DIR}/${domain}.conf")
     check_php_cache_woo=$(grep -w "php_cache_woo.conf" "${VHOST_DIR}/${domain}.conf")
-    rm -rf "${VHOST_DIR}"/"${domain}".conf
+    rm -f "${VHOST_DIR}/${domain}.conf"
 
     if [ -f "${CUSTOM_DIR}/wordpress.conf" ]; then
-        cp "${CUSTOM_DIR}"/wordpress.conf "${VHOST_DIR}"/"${domain}".conf
+        cp "${CUSTOM_DIR}/wordpress.conf" "${VHOST_DIR}/${domain}.conf" || return 1
     else
-        cp "${TEMPLATE_DIR}"/wordpress.conf "${VHOST_DIR}"/"${domain}".conf
+        cp "${TEMPLATE_DIR}/wordpress.conf" "${VHOST_DIR}/${domain}.conf" || return 1
     fi
 
-    sed -i "s/WEBSITE_USER/${user}/g" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "s/WEBSITE_DOMAIN/${domain}/g" "${VHOST_DIR}"/"${domain}".conf
+    sed -i "s/WEBSITE_USER/${user}/g" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "s/WEBSITE_DOMAIN/${domain}/g" "${VHOST_DIR}/${domain}.conf" \
+        || return 1
 
     if [[ "${plugins_cache}" != "other" ]]; then
-        sed -i "s|PLUGIN_CACHE|${set_cache}|g" "${VHOST_DIR}"/"${domain}".conf
-        sed -i '/staticfiles.conf/d' "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|PLUGIN_CACHE|${set_cache}|g" "${VHOST_DIR}/${domain}.conf" \
+            && sed -i '/staticfiles.conf/d' "${VHOST_DIR}/${domain}.conf" \
+            || return 1
     else
-        sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}"/"${domain}".conf
+        sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}/${domain}.conf" || return 1
     fi
 
     if [ -z "${rewrite}" ]; then
-        sed -i '/wordpress.conf/d' "${VHOST_DIR}"/"${domain}".conf
+        sed -i '/wordpress.conf/d' "${VHOST_DIR}/${domain}.conf" || return 1
     fi
 
     plugin_seo=$(grep -w "plugin_seo" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
     if [ -n "${plugin_seo}" ]; then
-        sed -i "s|PLUGIN_SEO|include ${NGINX_CONF_DIR}/wordpress/${plugin_seo}.conf;|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|PLUGIN_SEO|include ${NGINX_CONF_DIR}/wordpress/${plugin_seo}.conf;|g" "${VHOST_DIR}/${domain}.conf" || return 1
     else
-        sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}"/"${domain}".conf
+        sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}/${domain}.conf" || return 1
     fi
 
     disable_xmlrpc=$(grep -w "disable_xmlrpc" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
     if [ "${disable_xmlrpc}" == "no" ]; then
-        sed -i '/disable_xmlrpc.conf/d' "${VHOST_DIR}"/"${domain}".conf
+        sed -i '/disable_xmlrpc.conf/d' "${VHOST_DIR}/${domain}.conf" || return 1
     fi
 
     disable_user_api=$(grep -w "disable_user_api" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
     if [ "${disable_user_api}" == "no" ]; then
-        sed -i '/disable_user_api.conf/d' "${VHOST_DIR}"/"${domain}".conf
+        sed -i '/disable_user_api.conf/d' "${VHOST_DIR}/${domain}.conf" || return 1
     fi
 
     if [[ -f "/home/${user}/${domain}/htpasswd/wp-admin/.htpasswd" && -f "/home/${user}/${domain}/htpasswd/wp-admin/htpasswd.conf" ]]; then
-        sed -i "s|HTPASSWD|include /home/${user}/${domain}/wp-admin/htpasswd/htpasswd.conf;|g" "${VHOST_DIR}"/"${domain}".conf
-
-        sed -i "/limit_req/a auth_basic_user_file /home/${user}/${domain}/htpasswd/wp-admin/.htpasswd;" "${VHOST_DIR}"/"${domain}".conf
-        sed -i "/limit_req/a auth_basic \"Restricted\";" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|HTPASSWD|include /home/${user}/${domain}/wp-admin/htpasswd/htpasswd.conf;|g" "${VHOST_DIR}/${domain}.conf" \
+            && sed -i "/limit_req/a auth_basic_user_file /home/${user}/${domain}/htpasswd/wp-admin/.htpasswd;" "${VHOST_DIR}/${domain}.conf" \
+            && sed -i "/limit_req/a auth_basic \"Restricted\";" "${VHOST_DIR}/${domain}.conf" \
+            || return 1
     else
-        sed -i '/HTPASSWD/d' "${VHOST_DIR}"/"${domain}".conf
+        sed -i '/HTPASSWD/d' "${VHOST_DIR}/${domain}.conf" || return 1
     fi
 
     if [[ -f "${SSL_DIR}/${domain}/key.pem" && -f "${SSL_DIR}/${domain}/cert.pem" && -s "${SSL_DIR}/${domain}/key.pem" && -s "${SSL_DIR}/${domain}/cert.pem" ]]; then
         expired_date=$(echo "(" "$(date -d "$(openssl x509 -in "${SSL_DIR}"/"${domain}"/cert.pem -text -noout | grep "Not After" | cut -c 25-)" +%s)" - "$(date -d "now" +%s)" ")" / 86400 | bc)
         if [[ -n ${expired_date} && ${expired_date} -gt 0 ]]; then
-            sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i '/error_page 404/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}"/"${domain}".conf
-            sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/cert.pem;|g" "${VHOST_DIR}"/"${domain}".conf
-            sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;|g" "${VHOST_DIR}"/"${domain}".conf
+            sed -i '/return 404;/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i '/error_page 404/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/cert.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+                || return 1
         fi
     fi
 
     if [[ -f "${SSL_DIR}/${domain}/paid/key.pem" && -f "${SSL_DIR}/${domain}/paid/cert.pem" && -s "${SSL_DIR}/${domain}/paid/key.pem" && -s "${SSL_DIR}/${domain}/paid/cert.pem" ]]; then
         expired_date=$(echo "(" "$(date -d "$(openssl x509 -in "${SSL_DIR}"/"${domain}"/paid/cert.pem -text -noout | grep "Not After" | cut -c 25-)" +%s)" - "$(date -d "now" +%s)" ")" / 86400 | bc)
         if [[ -n ${expired_date} && ${expired_date} -gt 0 ]]; then
-            sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i '/error_page 404/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i '/https.conf;/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}"/"${domain}".conf
-            sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/paid/cert.pem;|g" "${VHOST_DIR}"/"${domain}".conf
-            sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/paid/key.pem;|g" "${VHOST_DIR}"/"${domain}".conf
+            sed -i '/return 404;/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i '/error_page 404/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i '/https.conf;/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/paid/cert.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/paid/key.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+                || return 1
         fi
     fi
 
     if [ -n "${check_php_cache}" ]; then
-        sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_cache.conf;|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_cache.conf;|g" "${VHOST_DIR}/${domain}.conf" || return 1
     elif [ -n "${check_php_cache_woo}" ]; then
-        sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_cache_woo.conf;|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_cache_woo.conf;|g" "${VHOST_DIR}/${domain}.conf" || return 1
     else
-        sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}/${domain}.conf" || return 1
     fi
+}
 
-    if [ ! -d "{WORDPRESS_CRON_DIR}" ]; then
+_apply_cache_wp_state() {
+    if [ ! -d "${WORDPRESS_CRON_DIR}" ]; then
         mkdir -p "${WORDPRESS_CRON_DIR}"
     fi
 
@@ -192,7 +198,7 @@ _added_cache_config() {
         crontab -l >wpcron
         echo "* * * * * bash /var/hostvn/menu/cronjob/wpcron >/dev/null 2>&1" >>wpcron
         crontab wpcron
-        rm -rf wpcron
+        rm -f wpcron
     fi
 
     sed -i '/plugin_cache=/d' "${USER_DIR}"/."${domain}".conf
@@ -221,20 +227,33 @@ _enable_cache_config() {
 
     if [[ -z "${ALERT}" ]]; then
         _set_cache_config
-        _added_cache_config
-        if [[ "${plugins_cache}" == "wprocket" && ! -f "${NGINX_CONF_DIR}/extra/rocket_nginx.conf;" ]]; then
-            cp /var/hostvn/menu/template/rocket_nginx.conf "${NGINX_CONF_DIR}"/extra/rocket_nginx.conf
+        nginx_bak_begin || return 1
+        nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${NGINX_CONF_DIR}/extra/rocket_nginx.conf" || {
+            nginx_bak_rollback
+            return 1
+        }
+        if ! _added_cache_config; then
+            nginx_bak_rollback
+            printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+            printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
+        fi
+        if [[ "${plugins_cache}" == "wprocket" && ! -f "${NGINX_CONF_DIR}/extra/rocket_nginx.conf" ]]; then
+            cp /var/hostvn/menu/template/rocket_nginx.conf "${NGINX_CONF_DIR}/extra/rocket_nginx.conf" || {
+                nginx_bak_rollback
+                printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+                return 1
+            }
         fi
 
-        if nginx -t; then
-            _restart_service
+        if nginx_safe_reload stack; then
+            _apply_cache_wp_state
             clear
             printf "%s\n" "${GREEN}Cau hinh Nginx voi plugin cache ${plugins_cache} thanh cong.${NC}"
         else
-            clear
-            nginx -t
             printf "%s\n" "${RED}${lang_error_vhost}${NC}"
             printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
         fi
     else
         clear
@@ -249,23 +268,46 @@ _disable_cache_config() {
         clear
         printf "${RED}%s${NC}\n" "Website chua duoc cau hinh plugins cache"
     else
+        nginx_bak_begin || return 1
+        nginx_bak_track "${VHOST_DIR}/${domain}.conf" || {
+            nginx_bak_rollback
+            return 1
+        }
         if [ "${plugins_cache}" == "wprocket" ]; then
-            sed -i "/rocket_nginx.conf/d" "${VHOST_DIR}"/"${domain}".conf
+            sed -i "/rocket_nginx.conf/d" "${VHOST_DIR}/${domain}.conf" || {
+                nginx_bak_rollback
+                printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+                return 1
+            }
         else
-            sed -i "/${plugins_cache}.conf/d" "${VHOST_DIR}"/"${domain}".conf
+            sed -i "/${plugins_cache}.conf/d" "${VHOST_DIR}/${domain}.conf" || {
+                nginx_bak_rollback
+                printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+                return 1
+            }
         fi
 
         staticfiles=$(grep -rnw "${VHOST_DIR}/${domain}.conf" -e "staticfiles.conf")
 
         if [ -z "${staticfiles}" ]; then
-            sed -i "/index.html/a include ${NGINX_CONF_DIR}/extra/staticfiles.conf;" "${VHOST_DIR}"/"${domain}".conf
+            sed -i "/index.html/a include ${NGINX_CONF_DIR}/extra/staticfiles.conf;" "${VHOST_DIR}/${domain}.conf" || {
+                nginx_bak_rollback
+                printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+                return 1
+            }
+        fi
+
+        if ! nginx_safe_reload stack; then
+            printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+            printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
         fi
 
         sed -i '/plugin_cache=/d' "${USER_DIR}"/."${domain}".conf
         echo "plugin_cache=" >>"${USER_DIR}"/."${domain}".conf
 
         if [ -f "${WORDPRESS_CRON_DIR}/${domain}" ]; then
-            rm -rf "${WORDPRESS_CRON_DIR}"/"${domain:?}"
+            rm -rf "${WORDPRESS_CRON_DIR:?}/${domain:?}"
         fi
 
         _cd_dir /home/"${user}"/"${domain}"/public_html

@@ -95,7 +95,7 @@ END
 _disable_cf_api() {
     if [ -f "/var/hostvn/.cloudflare.conf" ]; then
         while true; do
-            read -r -p "Ban muon xoa cau hinh CloudFlare API ? (y/n) " promt_disable_cf
+            read -r -p "Ban muon xoa cau hinh CloudFlare API ? (y/n) " promt_disable_cf || exit 0
             sleep 3
             echo
             if [[ "${promt_disable_cf}" =~ ^([yY])$ || "${promt_disable_cf}" =~ ^([nN])$ ]]; then
@@ -128,7 +128,7 @@ if [ "${action}" == "enable" ]; then
         if [ -z "${admin_email}" ]; then
             while true
             do
-                read -r -p "${INPUT_EMAIL}" admin_email
+                read -r -p "${INPUT_EMAIL}" admin_email || exit 0
                 echo
                 if [[ "${admin_email}" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,4}$ ]]; then
                     break

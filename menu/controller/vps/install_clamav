@@ -13,7 +13,7 @@
 _confirm(){
     while true
     do
-        read -r -p "Ban muon cai dat ClamAV ? (y/n) " prompt_clamav
+        read -r -p "Ban muon cai dat ClamAV ? (y/n) " prompt_clamav || exit 0
         echo
         if [[ "${prompt_clamav}" =~ ^([yY])$ || "${prompt_clamav}" =~ ^([nN])$ ]]; then
             break

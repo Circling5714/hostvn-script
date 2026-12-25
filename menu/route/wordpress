@@ -29,7 +29,7 @@ do
     printf "${GREEN}%s${NC}\n" "9. WordPress Lockdown"
     printf "${GREEN}%s${NC}\n" "10. Advanced"
     printf "${GREEN}%s${NC}\n" "==============================================="
-    read -r -p " ${SELECT_OPTION} " CHOICE
+    read -r -p " ${SELECT_OPTION} " CHOICE || exit 0
     if [ -z "${CHOICE}" ]
     then
         CHOICE=1

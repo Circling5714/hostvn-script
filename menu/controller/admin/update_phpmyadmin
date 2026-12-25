@@ -79,18 +79,22 @@ _run(){
 
     _update
     _config_phpmyadmin
-    if nginx -t; then
-        systemctl reload nginx
-        systemctl restart php"${php1_version}"-fpm
+    if nginx_safe_reload reload; then
+        local php_rc=0
+        systemctl restart php"${php1_version}"-fpm || php_rc=1
         if [ "${php2_release}" == "yes" ]; then
-            systemctl restart php"${php2_version}"-fpm
+            systemctl restart php"${php2_version}"-fpm || php_rc=1
+        fi
+        if [ "${php_rc}" -ne 0 ]; then
+            printf "%s\n" "${RED}Khoi dong lai PHP-FPM that bai.${NC}"
+            return 1
         fi
         clear
         printf "%s\n" "${GREEN}Update phpMyAdmin success.${NC}"
     else
-        nginx -t
         printf "%s\n" "${RED}${lang_error_vhost}${NC}"
         printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
     fi
 }
 

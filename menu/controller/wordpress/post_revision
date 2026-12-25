@@ -15,7 +15,7 @@ source /var/hostvn/menu/helpers/function
 
 _backup_confirm() {
     while true; do
-        read -r -p "Ban co muon backup Database khong? (y/n) " prompt_backup_db
+        read -r -p "Ban co muon backup Database khong? (y/n) " prompt_backup_db || exit 0
         echo
         if [[ "${prompt_backup_db}" =~ ^([yY])$ || "${prompt_backup_db}" =~ ^([nN])$ ]]; then
             break

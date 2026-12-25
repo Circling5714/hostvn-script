@@ -19,7 +19,7 @@ _confirm(){
     clear
     while true
     do
-        read -r -p "Ban muon cap nhat lai thong so SCRIPT ? (y/n) " prompt_update
+        read -r -p "Ban muon cap nhat lai thong so SCRIPT ? (y/n) " prompt_update || exit 0
         echo
         if [[ "${prompt_update}" =~ ^([yY])$ ]] || [[ "${prompt_update}" =~ ^([nN])$ ]]; then
             break
@@ -30,6 +30,10 @@ _confirm(){
 }
 
 _config_my_cnf(){
+    local db_bind="127.0.0.1"
+    if grep -qE '^[[:space:]]*bind-address[[:space:]]*=[[:space:]]*0\.0\.0\.0' /etc/mysql/my.cnf 2>/dev/null; then
+        db_bind="0.0.0.0"
+    fi
     mv /etc/mysql/my.cnf /etc/mysql/my.cnf."${CURRENT_DATE}"
     cat >>"/etc/mysql/my.cnf" <<EOmy_cnf
 [client]
@@ -51,7 +55,7 @@ character-set-server = utf8mb4
 datadir=/var/lib/mysql
 socket = /run/mysqld/mysqld.sock
 
-#bind-address=127.0.0.1
+bind-address=${db_bind}
 
 tmpdir=/tmp
 
@@ -337,20 +341,23 @@ _run(){
 
     _change_php_user
 
-    if nginx -t; then
-        systemctl reload nginx
-        systemctl restart php"${php1_version}"-fpm
+    if nginx_safe_reload reload; then
+        local svc_rc=0
+        systemctl restart php"${php1_version}"-fpm || svc_rc=1
         if [ "${php2_release}" == "yes" ]; then
-            systemctl restart php"${php2_version}"-fpm
+            systemctl restart php"${php2_version}"-fpm || svc_rc=1
         fi
-        systemctl restart mariadb
+        systemctl restart mariadb || svc_rc=1
+        if [ "${svc_rc}" -ne 0 ]; then
+            printf "%s\n" "${RED}Khoi dong lai PHP-FPM/MariaDB that bai.${NC}"
+            return 1
+        fi
         clear
         printf "%s\n" "${GREEN}Cap nhat lai thong so thanh cong.${NC}"
     else
-        clear
-        nginx -t
         printf "%s\n" "${RED}${lang_error_vhost}${NC}"
         printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
     fi
 }
 

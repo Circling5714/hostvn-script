@@ -23,7 +23,7 @@ _set_var() {
     user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
 
     while true; do
-        read -r -p "Ban co muon su dung thong tin Mysql mac dinh khi them ten mien khong ? (y/n) " prompt_mysql_info
+        read -r -p "Ban co muon su dung thong tin Mysql mac dinh khi them ten mien khong ? (y/n) " prompt_mysql_info || exit 0
         echo
         if [[ "${prompt_mysql_info}" =~ ^([yY])$ || "${prompt_mysql_info}" =~ ^([nN])$ ]]; then
             break
@@ -39,7 +39,7 @@ _set_var() {
     else
         while true; do
             printf "%s\n" "${RED}User Mysql chi duoc phep chua chu cai viet thuong, chu so va dau gach duoi.${NC}"
-            read -r -p "Nhap vao User Mysql ban muon su dung: " db_user
+            read -r -p "Nhap vao User Mysql ban muon su dung: " db_user || exit 0
             echo
             if validate_db_name "${db_user}" && if_mysql_user_exists "${db_user}"; then
                 break
@@ -50,7 +50,7 @@ _set_var() {
 
         while true; do
             printf "%s\n" "${RED}Ten database chi duoc phep chua chu cai viet thuong, chu so va dau gach duoi.${NC}"
-            read -r -p "Nhap vao Ten database muon su dung: " db_name
+            read -r -p "Nhap vao Ten database muon su dung: " db_name || exit 0
             echo
             if validate_db_name "${db_name}" && if_db_exists "${db_name}"; then
                 break
@@ -70,7 +70,7 @@ _set_var() {
 _doc_root_empty() {
     if docroot_empty_or_not "$user" "$domain"; then
         while true; do
-            read -r -p "Thu muc public_html dang co du lieu. Ban co muon xoa du lieu khong ? (y/n) " prompt_install
+            read -r -p "Thu muc public_html dang co du lieu. Ban co muon xoa du lieu khong ? (y/n) " prompt_install || exit 0
             echo
             if [[ "${prompt_install}" =~ ^([yY])$ || "${prompt_install}" =~ ^([nN])$ ]]; then
                 break
@@ -80,7 +80,7 @@ _doc_root_empty() {
         done
     else
         while true; do
-            read -r -p "Ban muon cai dat WordPress tu dong ? (y/n) " prompt_install
+            read -r -p "Ban muon cai dat WordPress tu dong ? (y/n) " prompt_install || exit 0
             echo
             if [[ "${prompt_install}" =~ ^([yY])$ || "${prompt_install}" =~ ^([nN])$ ]]; then
                 break
@@ -96,7 +96,7 @@ _database_empty() {
         prompt_install="y"
     else
         while true; do
-            read -r -p "Database dang co du lieu. Ban co muon xoa du lieu hien co khong ? (y/n) " prompt_install
+            read -r -p "Database dang co du lieu. Ban co muon xoa du lieu hien co khong ? (y/n) " prompt_install || exit 0
             echo
             if [[ "${prompt_install}" =~ ^([yY])$ || "${prompt_install}" =~ ^([nN])$ ]]; then
                 break
@@ -109,7 +109,7 @@ _database_empty() {
 
 _change_prefix() {
     while true; do
-        read -r -p "Ban co muon thay doi database prefix khong (Mac dinh la wp_)? (y/n) " prompt_prefix
+        read -r -p "Ban co muon thay doi database prefix khong (Mac dinh la wp_)? (y/n) " prompt_prefix || exit 0
         echo
         if [[ "${prompt_prefix}" =~ ^([yY])$ || "${prompt_prefix}" =~ ^([nN])$ ]]; then
             break
@@ -158,44 +158,55 @@ END
 }
 
 _create_vhost() {
-    rm -rf "${VHOST_DIR}"/"${domain}".conf
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" || {
+        nginx_bak_rollback
+        return 1
+    }
+    rm -f "${VHOST_DIR}/${domain}.conf"
 
     if [ -f "${CUSTOM_DIR}/wordpress.conf" ]; then
-        cp "${CUSTOM_DIR}"/wordpress.conf "${VHOST_DIR}"/"${domain}".conf
+        cp "${CUSTOM_DIR}/wordpress.conf" "${VHOST_DIR}/${domain}.conf" || { nginx_bak_rollback; return 1; }
     else
-        cp "${TEMPLATE_DIR}"/wordpress.conf "${VHOST_DIR}"/"${domain}".conf
+        cp "${TEMPLATE_DIR}/wordpress.conf" "${VHOST_DIR}/${domain}.conf" || { nginx_bak_rollback; return 1; }
     fi
 
-    sed -i "s/WEBSITE_USER/${user}/g" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "s/WEBSITE_DOMAIN/${domain}/g" "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/HTPASSWD/d' "${VHOST_DIR}"/"${domain}".conf
+    sed -i "s/WEBSITE_USER/${user}/g" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "s/WEBSITE_DOMAIN/${domain}/g" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/HTPASSWD/d' "${VHOST_DIR}/${domain}.conf" \
+        || { nginx_bak_rollback; return 1; }
 
     if [[ -f "${SSL_DIR}/${domain}/key.pem" && -f "${SSL_DIR}/${domain}/cert.pem" && -s "${SSL_DIR}/${domain}/key.pem" && -s "${SSL_DIR}/${domain}/cert.pem" ]]; then
         expired_date=$(echo "(" "$(date -d "$(openssl x509 -in "${SSL_DIR}"/"${domain}"/cert.pem -text -noout | grep "Not After" | cut -c 25-)" +%s)" - "$(date -d "now" +%s)" ")" / 86400 | bc)
         if [[ -n ${expired_date} && ${expired_date} -gt 0 ]]; then
-            sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i '/error_page 404/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}"/"${domain}".conf
-            sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/cert.pem;|g" "${VHOST_DIR}"/"${domain}".conf
-            sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;|g" "${VHOST_DIR}"/"${domain}".conf
+            sed -i '/return 404;/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i '/error_page 404/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/cert.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+                || { nginx_bak_rollback; return 1; }
         fi
     fi
 
     if [[ -f "${SSL_DIR}/${domain}/paid/key.pem" && -f "${SSL_DIR}/${domain}/paid/cert.pem" && -s "${SSL_DIR}/${domain}/paid/key.pem" && -s "${SSL_DIR}/${domain}/paid/cert.pem" ]]; then
         expired_date=$(echo "(" "$(date -d "$(openssl x509 -in "${SSL_DIR}"/"${domain}"/paid/cert.pem -text -noout | grep "Not After" | cut -c 25-)" +%s)" - "$(date -d "now" +%s)" ")" / 86400 | bc)
         if [[ -n ${expired_date} && ${expired_date} -gt 0 ]]; then
-            sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i '/error_page 404/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i '/https.conf;/d' "${VHOST_DIR}"/"${domain}".conf
-            sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}"/"${domain}".conf
-            sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/paid/cert.pem;|g" "${VHOST_DIR}"/"${domain}".conf
-            sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/paid/key.pem;|g" "${VHOST_DIR}"/"${domain}".conf
+            sed -i '/return 404;/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i '/error_page 404/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i '/https.conf;/d' "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/paid/cert.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+                && sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/paid/key.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+                || { nginx_bak_rollback; return 1; }
         fi
     fi
 
-    sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}"/"${domain}".conf
+    sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}/${domain}.conf" || {
+        nginx_bak_rollback
+        return 1
+    }
 }
 
 _permission(){
@@ -243,18 +254,20 @@ _run() {
             _auto_install
             clear
 
-            _create_vhost
+            if ! _create_vhost; then
+                printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+                printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+                return 1
+            fi
             _permission
-            if nginx -t; then
-                _restart_service
+            if nginx_safe_reload stack; then
                 clear
                 printf "%s\n" "${GREEN}Cai dat WordPress thanh cong.${NC}"
                 _show_info
             else
-                clear
-                nginx -t
                 printf "%s\n" "${RED}${lang_error_vhost}${NC}"
                 printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+                return 1
             fi
         else
             clear

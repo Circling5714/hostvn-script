@@ -71,38 +71,49 @@ _auto_install_plugins(){
 }
 
 _create_vhost() {
-    rm -rf "${VHOST_DIR}"/"${domain}".conf
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" || {
+        nginx_bak_rollback
+        return 1
+    }
+    rm -f "${VHOST_DIR}/${domain}.conf"
 
     if [ -f "${CUSTOM_DIR}/wordpress.conf" ]; then
-        cp "${CUSTOM_DIR}"/wordpress.conf "${VHOST_DIR}"/"${domain}".conf
+        cp "${CUSTOM_DIR}/wordpress.conf" "${VHOST_DIR}/${domain}.conf" || { nginx_bak_rollback; return 1; }
     else
-        cp "${TEMPLATE_DIR}"/wordpress.conf "${VHOST_DIR}"/"${domain}".conf
+        cp "${TEMPLATE_DIR}/wordpress.conf" "${VHOST_DIR}/${domain}.conf" || { nginx_bak_rollback; return 1; }
     fi
 
-    sed -i "s/WEBSITE_USER/${user}/g" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "s/WEBSITE_DOMAIN/${domain}/g" "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/HTPASSWD/d' "${VHOST_DIR}"/"${domain}".conf
+    sed -i "s/WEBSITE_USER/${user}/g" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "s/WEBSITE_DOMAIN/${domain}/g" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/PLUGIN_CACHE/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/PLUGIN_SEO/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/HTPASSWD/d' "${VHOST_DIR}/${domain}.conf" \
+        || { nginx_bak_rollback; return 1; }
 
     if [[ -f "${SSL_DIR}/${domain}/key.pem" && -f "${SSL_DIR}/${domain}/cert.pem" && -s "${SSL_DIR}/${domain}/key.pem" && -s "${SSL_DIR}/${domain}/cert.pem" ]]; then
-        sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i '/error_page 404/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}"/"${domain}".conf
-        sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/cert.pem;|g" "${VHOST_DIR}"/"${domain}".conf
-        sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i '/return 404;/d' "${VHOST_DIR}/${domain}.conf" \
+            && sed -i '/error_page 404/d' "${VHOST_DIR}/${domain}.conf" \
+            && sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}/${domain}.conf" \
+            && sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/${domain}/cert.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+            && sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+            || { nginx_bak_rollback; return 1; }
     fi
 
     if [[ -f "${SSL_DIR}/paid/${domain}/key.pem" && -f "${SSL_DIR}/paid/${domain}/cert.pem" && -s "${SSL_DIR}/paid/${domain}/key.pem" && -s "${SSL_DIR}/paid/${domain}/cert.pem" ]]; then
-        sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i '/error_page 404/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i '/https.conf;/d' "${VHOST_DIR}"/"${domain}".conf
-        sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}"/"${domain}".conf
-        sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/paid/${domain}/cert.pem;|g" "${VHOST_DIR}"/"${domain}".conf
-        sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/paid/${domain}/key.pem;|g" "${VHOST_DIR}"/"${domain}".conf
+        sed -i '/return 404;/d' "${VHOST_DIR}/${domain}.conf" \
+            && sed -i '/error_page 404/d' "${VHOST_DIR}/${domain}.conf" \
+            && sed -i '/https.conf;/d' "${VHOST_DIR}/${domain}.conf" \
+            && sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}/${domain}.conf" \
+            && sed -i "s|ssl_certificate ${SSL_DIR}/server/server.crt;|ssl_certificate ${SSL_DIR}/paid/${domain}/cert.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+            && sed -i "s|ssl_certificate_key ${SSL_DIR}/server/server.key;|ssl_certificate_key ${SSL_DIR}/paid/${domain}/key.pem;|g" "${VHOST_DIR}/${domain}.conf" \
+            || { nginx_bak_rollback; return 1; }
     fi
 
-    sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}"/"${domain}".conf
+    sed -i "s|PHP_CONFIG|include ${NGINX_CONF_DIR}/php/${domain}/php_no_cache.conf;|g" "${VHOST_DIR}/${domain}.conf" || {
+        nginx_bak_rollback
+        return 1
+    }
 }
 
 _show_info() {
@@ -130,7 +141,7 @@ _run() {
 
         while true
         do
-            read -r -p "${INPUT_EMAIL}" admin_email
+            read -r -p "${INPUT_EMAIL}" admin_email || exit 0
             echo
             if [[ "${admin_email}" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,4}$ ]]; then
                 break
@@ -146,17 +157,19 @@ _run() {
         _auto_install_plugins
        clear
 
-        _create_vhost
-        if nginx -t; then
-            _restart_service
+        if ! _create_vhost; then
+            printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+            printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
+        fi
+        if nginx_safe_reload stack; then
             clear
             printf "%s\n" "${GREEN}Cai dat WordPress thanh cong.${NC}"
             _show_info
         else
-            clear
-            nginx -t
             printf "%s\n" "${RED}${lang_error_vhost}${NC}"
             printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+            return 1
         fi
     else
         clear

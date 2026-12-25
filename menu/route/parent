@@ -11,7 +11,7 @@
 ######################################################################
 
 menu_primary(){
-    hostvn
+    exec hostvn
 }
 
 menu_domain(){
@@ -202,6 +202,10 @@ lemp_php_allow_proc_close(){
     . /var/hostvn/menu/controller/php/proc_close
 }
 
+lemp_update_php(){
+    . /var/hostvn/menu/controller/php/update_php
+}
+
 lemp_database(){
     . /var/hostvn/menu/route/lemp_database
 }
@@ -226,6 +230,10 @@ lemp_remote_mysql(){
     . /var/hostvn/menu/controller/database/remote_mysql
 }
 
+lemp_upgrade_mariadb(){
+    . /var/hostvn/menu/controller/database/upgrade_mariadb
+}
+
 lemp_log(){
     . /var/hostvn/menu/route/lemp_log
 }
@@ -248,6 +256,10 @@ firewall_extra_jails(){
 
 firewall_cf_waf(){
     . /var/hostvn/menu/controller/firewall/cf_waf
+}
+
+firewall_whitelist(){
+    . /var/hostvn/menu/controller/firewall/whitelist
 }
 
 menu_permission(){
@@ -284,6 +296,16 @@ wordpress_update_plugins(){
 
 wordpress_deactivate_all_plugins(){
     . /var/hostvn/menu/controller/wordpress/deactivate_all_plugins
+}
+
+wordpress_list_plugins(){
+    local PLG_MODE="list"
+    . /var/hostvn/menu/controller/wordpress/plugins_manual
+}
+
+wordpress_update_plugin_manual(){
+    local PLG_MODE="manual"
+    . /var/hostvn/menu/controller/wordpress/plugins_manual
 }
 
 wordpress_optimize_database(){

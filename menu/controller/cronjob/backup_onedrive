@@ -14,9 +14,16 @@ source /var/hostvn/menu/validate/rule
 source /var/hostvn/menu/helpers/function
 
 _select_type() {
-    echo "Lua chon kieu backup ?"
-    PS3='Nhap lua chon cua ban (1-3): '
-    options=("Backup theo ten mien" "Backup toan bo ten mien" "Huy tao cronjob")
+    echo "Lua chon thao tac cronjob backup ?"
+    PS3='Nhap lua chon cua ban (1-6): '
+    options=(
+        "Backup theo ten mien"
+        "Backup toan bo ten mien"
+        "Xem danh sach ten mien da tao backup"
+        "Doi lich backup cua ten mien (ngay/tuan/thang/nam)"
+        "Xoa ten mien khoi cron backup (khong xoa file backup)"
+        "Huy tao cronjob"
+    )
     select opt in "${options[@]}"; do
         case $opt in
         "Backup theo ten mien")
@@ -27,6 +34,18 @@ _select_type() {
             type="all"
             break
             ;;
+        "Xem danh sach ten mien da tao backup")
+            type="list"
+            break
+            ;;
+        "Doi lich backup cua ten mien (ngay/tuan/thang/nam)")
+            type="edit"
+            break
+            ;;
+        "Xoa ten mien khoi cron backup (khong xoa file backup)")
+            type="remove"
+            break
+            ;;
         "Huy tao cronjob")
             type="0"
             break
@@ -34,6 +53,234 @@ _select_type() {
         *) printf "%s\n" "${RED}Ban nhap sai, vui long nhap lai.${NC}" ;;
         esac
     done
+}
+
+_get_backed_up_domains() {
+    backed_domains=()
+    if [ -d "${BASH_DIR}/onedrive" ]; then
+        for f in "${BASH_DIR}"/onedrive/*; do
+            [ -f "${f}" ] || continue
+            local d
+            d=$(basename "${f}")
+            if [ -f "${USER_DIR}/.${d}.conf" ]; then
+                backed_domains+=("${d}")
+            fi
+        done
+    fi
+}
+
+_format_time_label() {
+    case "$1" in
+        "@midnight") echo "Hang ngay (@midnight)" ;;
+        "@weekly")   echo "Hang tuan (@weekly)" ;;
+        "@monthly")  echo "Hang thang (@monthly)" ;;
+        "@yearly")   echo "Hang nam (@yearly)" ;;
+        *)           echo "${1:-Chua ro}" ;;
+    esac
+}
+
+_domain_cron_info() {
+    local d="$1" f="${BASH_DIR}/onedrive/${1}"
+    d_time=$(grep -w '^time' "${f}" 2>/dev/null | cut -f2 -d'=')
+    d_num=$(grep -w '^backup_num' "${f}" 2>/dev/null | cut -f2 -d'=')
+    if [ -z "${d_time}" ]; then
+        d_time=$(crontab -l 2>/dev/null | grep -E "backup_onedrive_one([[:space:]]+${d})?([[:space:]]|>|$)" | head -1 | awk '{print $1}')
+    fi
+    [ -z "${d_num}" ] && d_num=$(grep -w "backup_num" "${FILE_INFO}" 2>/dev/null | cut -f2 -d'=')
+}
+
+_select_domain_backup() {
+    domain=""
+    if [[ "$(ls -A "${USER_DIR}")" ]]; then
+        _get_backed_up_domains
+        if [ "${#backed_domains[@]}" -gt 0 ]; then
+            printf "${GREEN}Ten mien da tao backup:${NC}\n"
+            for bd in "${backed_domains[@]}"; do
+                _domain_cron_info "${bd}"
+                printf "  - %s (%s, luu %s ngay)\n" "${bd}" "$(_format_time_label "${d_time}")" "${d_num:-?}"
+            done
+            echo "----------------------------------------------"
+        fi
+        domains=()
+        _cd_dir "${USER_DIR}"
+        for entry_domain in .*.conf; do
+            local d=${entry_domain/.}
+            d=${d//.conf}
+            if [ "${d}" != '*' ] && [ ! -f "${BASH_DIR}/onedrive/${d}" ]; then
+                domains+=("${d}")
+            fi
+        done
+        if [ "${#domains[@]}" -eq 0 ]; then
+            ALERT=$(printf "%s\n" "${GREEN}Tat ca ten mien tren VPS deu da duoc tao backup truoc do.${NC}")
+            return
+        fi
+        echo "${LIST_DOMAIN}"
+        PS3="${INPUT_SELECT} [0 = Thoat]: "
+        select opt_domain in "${domains[@]}"; do
+            domain=$opt_domain
+            break
+        done
+    else
+        ALERT=$(printf "%s\n" "${RED}${EMPTY_DOMAIN}${NC}")
+    fi
+}
+
+_list_backed_up_domains() {
+    clear
+    printf "%s==============================================%s\n" "${GREEN}" "${NC}"
+    printf "%s     Danh sach ten mien da tao backup         %s\n" "${GREEN}" "${NC}"
+    printf "%s==============================================%s\n" "${GREEN}" "${NC}"
+    local cron_all
+    cron_all=$(crontab -l 2>/dev/null | grep -w 'backup_onedrive_all')
+    if [ -n "${cron_all}" ]; then
+        local all_time all_num
+        all_time=$(echo "${cron_all}" | awk '{print $1}')
+        all_num=$(grep -w "backup_num" "${FILE_INFO}" 2>/dev/null | cut -f2 -d'=')
+        printf "Che do         : ${GREEN}Backup toan bo ten mien (backup_onedrive_all)${NC}\n"
+        printf "Lich chay      : ${GREEN}%s (luu %s ngay)${NC}\n" "$(_format_time_label "${all_time}")" "${all_num:-?}"
+        printf "%s----------------------------------------------%s\n" "${GREEN}" "${NC}"
+    fi
+    _get_backed_up_domains
+    if [ "${#backed_domains[@]}" -eq 0 ]; then
+        if [ -z "${cron_all}" ]; then
+            printf "%s\n" "${RED}Chua co ten mien nao duoc tao backup theo ten mien.${NC}"
+        else
+            printf "%s\n" "${GREEN}Dang backup tat ca ten mien tren VPS.${NC}"
+        fi
+        printf "%s==============================================%s\n" "${GREEN}" "${NC}"
+        echo ""
+        return
+    fi
+
+    local i=1
+    for d in "${backed_domains[@]}"; do
+        _domain_cron_info "${d}"
+        printf "${GREEN}%d.${NC} %-25s | Lich: %-22s | Luu: %s ngay\n" \
+            "${i}" "${d}" "$(_format_time_label "${d_time}")" "${d_num:-?}"
+        i=$((i + 1))
+    done
+    printf "%s==============================================%s\n\n" "${GREEN}" "${NC}"
+}
+
+_remove_domain_from_cron() {
+    clear
+    _get_backed_up_domains
+    if [ "${#backed_domains[@]}" -eq 0 ]; then
+        printf "%s\n\n" "${RED}Chua co ten mien nao trong danh sach cron backup theo ten mien.${NC}"
+        return
+    fi
+
+    printf "%s==============================================%s\n" "${GREEN}" "${NC}"
+    printf "%s   Xoa ten mien khoi cron backup (giu file)   %s\n" "${GREEN}" "${NC}"
+    printf "%s==============================================%s\n" "${GREEN}" "${NC}"
+    local i=1
+    for d in "${backed_domains[@]}"; do
+        _domain_cron_info "${d}"
+        printf "${GREEN}%d.${NC} %-25s | Lich: %-22s\n" \
+            "${i}" "${d}" "$(_format_time_label "${d_time}")"
+        i=$((i + 1))
+    done
+    printf "%s==============================================%s\n" "${GREEN}" "${NC}"
+    read -r -p "Nhap STT ten mien muon xoa khoi cron backup [0 = Thoat]: " del_idx
+    if [[ -z "${del_idx}" || "${del_idx}" == "0" ]]; then
+        clear
+        printf "%s\n\n" "${RED}Ban da chon huy thao tac.${NC}"
+        return
+    fi
+    if ! [[ "${del_idx}" =~ ^[0-9]+$ ]] || [ "${del_idx}" -lt 1 ] || [ "${del_idx}" -gt "${#backed_domains[@]}" ]; then
+        clear
+        printf "%s\n\n" "${RED}Lua chon khong chinh xac.${NC}"
+        return
+    fi
+
+    local del_domain="${backed_domains[$((del_idx - 1))]}"
+    local legacy_line legacy_time
+    legacy_line=$(crontab -u root -l 2>/dev/null | grep -E 'backup_onedrive_one[[:space:]]+>' | head -1)
+    legacy_time=$(echo "${legacy_line}" | awk '{print $1}')
+
+    # Chi xoa file cau hinh lich cron cua ten mien va dong crontab, KHONG xoa file backup
+    rm -f "${BASH_DIR}/onedrive/${del_domain}"
+
+    crontab -u root -l 2>/dev/null \
+        | grep -vE 'backup_onedrive_one[[:space:]]+>' \
+        | grep -vE "backup_onedrive_one[[:space:]]+${del_domain}([[:space:]]|>|$)" > backupOneDrive
+
+    _get_backed_up_domains
+    if [ -n "${legacy_time}" ] && [ "${#backed_domains[@]}" -gt 0 ]; then
+        for rem_d in "${backed_domains[@]}"; do
+            if ! grep -qE "backup_onedrive_one[[:space:]]+${rem_d}([[:space:]]|>|$)" backupOneDrive 2>/dev/null; then
+                local rem_t
+                rem_t=$(grep -w '^time' "${BASH_DIR}/onedrive/${rem_d}" 2>/dev/null | cut -f2 -d'=')
+                [ -z "${rem_t}" ] && rem_t="${legacy_time}"
+                echo "${rem_t} bash /var/hostvn/menu/cronjob/backup_onedrive_one ${rem_d} >/dev/null 2>&1" >> backupOneDrive
+            fi
+        done
+    fi
+
+    crontab backupOneDrive
+    rm -f backupOneDrive
+    clear
+    printf "${GREEN}Da xoa %s khoi cron backup. Cac file backup da luu duoc giu nguyen.${NC}\n\n" "${del_domain}"
+}
+
+_change_domain_schedule() {
+    clear
+    _get_backed_up_domains
+    if [ "${#backed_domains[@]}" -eq 0 ]; then
+        printf "%s\n\n" "${RED}Chua co ten mien nao trong danh sach cron backup de doi lich.${NC}"
+        return
+    fi
+
+    printf "%s==============================================%s\n" "${GREEN}" "${NC}"
+    printf "%s       Doi lich backup cua ten mien           %s\n" "${GREEN}" "${NC}"
+    printf "%s==============================================%s\n" "${GREEN}" "${NC}"
+    local i=1
+    for d in "${backed_domains[@]}"; do
+        _domain_cron_info "${d}"
+        printf "${GREEN}%d.${NC} %-25s | Hien tai: %-22s | Luu: %s ngay\n" \
+            "${i}" "${d}" "$(_format_time_label "${d_time}")" "${d_num:-?}"
+        i=$((i + 1))
+    done
+    printf "%s==============================================%s\n" "${GREEN}" "${NC}"
+    read -r -p "Nhap STT ten mien muon doi lich backup [0 = Thoat]: " edit_idx
+    if [[ -z "${edit_idx}" || "${edit_idx}" == "0" ]]; then
+        clear
+        printf "%s\n\n" "${RED}Ban da chon huy thao tac.${NC}"
+        return
+    fi
+    if ! [[ "${edit_idx}" =~ ^[0-9]+$ ]] || [ "${edit_idx}" -lt 1 ] || [ "${edit_idx}" -gt "${#backed_domains[@]}" ]; then
+        clear
+        printf "%s\n\n" "${RED}Lua chon khong chinh xac.${NC}"
+        return
+    fi
+
+    domain="${backed_domains[$((edit_idx - 1))]}"
+    _domain_cron_info "${domain}"
+
+    echo ""
+    printf "Dang doi lich cho: ${GREEN}%s${NC} (Hien tai: %s, luu %s ngay)\n" \
+        "${domain}" "$(_format_time_label "${d_time}")" "${d_num:-?}"
+    _select_time
+    if [ "${time}" == "0" ]; then
+        clear
+        printf "%s\n\n" "${RED}Huy doi lich cronjob.${NC}"
+        return
+    fi
+    _set_backup_time
+    if [[ "${backup_num}" == "0" || -z "${backup_num}" ]]; then
+        clear
+        printf "%s\n\n" "${RED}Huy doi lich cronjob.${NC}"
+        return
+    fi
+
+    cat > "${BASH_DIR}/onedrive/${domain}" <<EOF
+time=${time}
+backup_num=${backup_num}
+EOF
+    _create_cron_backup_one
+    clear
+    printf "${GREEN}Da cap nhat lich backup cho %s sang %s (luu %s ngay).${NC}\n\n" \
+        "${domain}" "$(_format_time_label "${time}")" "${backup_num}"
 }
 
 _select_time() {
@@ -72,7 +319,7 @@ _input_backup_num() {
     echo "VD: Backup hang ngay va nhap 14 - Se luu backup 14 ngay gan nhat - Cac ban cu hon se bi xoa"
     echo "VD: Backup hang tuan va nhap 3 - Se luu backup 3 tuan gan nhat - Cac ban cu hon se bi xoa"
     while true; do
-        read -r -p "Nhap vao lua chon cua ban [0 = Thoat]:" backup_num
+        read -r -p "Nhap vao lua chon cua ban [0 = Thoat]:" backup_num || exit 0
         echo
         if [[ "${backup_num}" =~ ^[0-9]+$ ]]; then
             break
@@ -93,9 +340,6 @@ _set_backup_time() {
     else
         backup_num="${backup_num}"
     fi
-
-    sed -i '/backup_num=/d' "${FILE_INFO}"
-    echo "backup_num=${backup_num}" >>"${FILE_INFO}"
 }
 
 _delete_old_backup_cron(){
@@ -116,29 +360,48 @@ _delete_old_backup_cron(){
 }
 
 _create_cron_backup_all() {
-    cron_all_exists=$(crontab -l | grep -w 'backup_onedrive_all')
-    if [ -z "${cron_all_exists}" ]; then
-        _delete_old_backup_cron
-        crontab -l >backupOneDrive
-        echo "${time} bash /var/hostvn/menu/cronjob/backup_onedrive_all >/dev/null 2>&1" >>backupOneDrive
-        crontab backupOneDrive
-        rm -rf backupOneDrive
-    fi
+    _delete_old_backup_cron
+    sed -i '/backup_num=/d' "${FILE_INFO}"
+    echo "backup_num=${backup_num}" >>"${FILE_INFO}"
+    crontab -u root -l 2>/dev/null | grep -v 'backup_onedrive_one' | grep -v 'backup_onedrive_all' >backupOneDrive
+    echo "${time} bash /var/hostvn/menu/cronjob/backup_onedrive_all >/dev/null 2>&1" >>backupOneDrive
+    crontab backupOneDrive
+    rm -rf backupOneDrive
 }
 
 _create_cron_backup_one() {
-    cron_one_exists=$(crontab -l | grep -w 'backup_onedrive_one')
-    if [ -z "${cron_one_exists}" ]; then
-        _delete_old_backup_cron
-        crontab -l >backupOneDrive
-        echo "${time} bash /var/hostvn/menu/cronjob/backup_onedrive_one >/dev/null 2>&1" >> backupOneDrive
-        crontab backupOneDrive
-        rm -rf backupOneDrive
+    _delete_old_backup_cron
+    local legacy_line legacy_time
+    legacy_line=$(crontab -u root -l 2>/dev/null | grep -E 'backup_onedrive_one[[:space:]]+>' | head -1)
+    legacy_time=$(echo "${legacy_line}" | awk '{print $1}')
+
+    crontab -u root -l 2>/dev/null \
+        | grep -v 'backup_onedrive_all' \
+        | grep -vE 'backup_onedrive_one[[:space:]]+>' \
+        | grep -vE "backup_onedrive_one[[:space:]]+${domain}([[:space:]]|>|$)" >backupOneDrive
+
+    if [ -n "${legacy_time}" ] && [ -d "${BASH_DIR}/onedrive" ]; then
+        for f in "${BASH_DIR}"/onedrive/*; do
+            [ -f "${f}" ] || continue
+            local old_d
+            old_d=$(basename "${f}")
+            [ "${old_d}" == "${domain}" ] && continue
+            if ! grep -qE "backup_onedrive_one[[:space:]]+${old_d}([[:space:]]|>|$)" backupOneDrive 2>/dev/null; then
+                local old_t
+                old_t=$(grep -w '^time' "${f}" 2>/dev/null | cut -f2 -d'=')
+                [ -z "${old_t}" ] && old_t="${legacy_time}"
+                echo "${old_t} bash /var/hostvn/menu/cronjob/backup_onedrive_one ${old_d} >/dev/null 2>&1" >>backupOneDrive
+            fi
+        done
     fi
+
+    echo "${time} bash /var/hostvn/menu/cronjob/backup_onedrive_one ${domain} >/dev/null 2>&1" >> backupOneDrive
+    crontab backupOneDrive
+    rm -rf backupOneDrive
 }
 
 _backup_one() {
-    _select_domain
+    _select_domain_backup
     if [[ -z "${domain}" && -z "${ALERT}" ]]; then
         clear
         printf "%s\n" "${RED}Ban da chon huy thao tac.${NC}"
@@ -154,17 +417,16 @@ _backup_one() {
                     clear
                     printf "%s\n" "${RED}Huy tao cronjob.${NC}"
                 else
-#                    sed -i '/remote/d' "${FILE_INFO}"
-#                    echo "remote=onedrive" >>"${FILE_INFO}"
                     if [ ! -d "${BASH_DIR}/onedrive" ]; then
                         mkdir -p "${BASH_DIR}/onedrive"
                     fi
-                    if [ ! -f "${BASH_DIR}/onedrive/${domain}" ]; then
-                        touch "${BASH_DIR}"/onedrive/"${domain}"
-                    fi
+                    cat > "${BASH_DIR}/onedrive/${domain}" <<EOF
+time=${time}
+backup_num=${backup_num}
+EOF
                     _create_cron_backup_one
                     clear
-                    printf "%s\n" "${GREEN}Tao cronjob thanh cong.${NC}"
+                    printf "%s\n" "${GREEN}Tao cronjob thanh cong cho ${domain} (${time}).${NC}"
                     echo ""
                 fi
             fi
@@ -199,6 +461,12 @@ _run() {
     if [ "${type}" == "0" ]; then
         clear
         printf "%s\n" "${RED}Huy tao cronjob.${NC}"
+    elif [ "${type}" == "list" ]; then
+        _list_backed_up_domains
+    elif [ "${type}" == "edit" ]; then
+        _change_domain_schedule
+    elif [ "${type}" == "remove" ]; then
+        _remove_domain_from_cron
     else
         if [ "${type}" == "one" ]; then
             _backup_one
@@ -213,6 +481,7 @@ time=""
 backup_num=""
 domain=""
 type=""
+backed_domains=()
 
 if [ -f "/root/.config/rclone/rclone.conf" ]; then
     check_onedrive_remote=$(grep -w "onedrive" "/root/.config/rclone/rclone.conf" | cut -f2 -d'=')

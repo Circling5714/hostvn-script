@@ -43,7 +43,7 @@ _select_ssl_type(){
 _confirm_sign_ssl() {
     printf "${RED}%s${NC}\n" "Luu y: Let's Encrypt gioi han so request SSL vi vay viec tao qua nhieu request SSL se bi chan ko tao duoc SSL."
     while true; do
-        read -r -p "Ban muon cai dat SSL cho Domain ${domain} ? (y/n) " promt_sign_ssl
+        read -r -p "Ban muon cai dat SSL cho Domain ${domain} ? (y/n) " promt_sign_ssl || exit 0
         echo
         if [[ "${promt_sign_ssl}" =~ ^([yY])$ || "${promt_sign_ssl}" =~ ^([nN])$ ]]; then
             break
@@ -102,19 +102,33 @@ _method_verify() {
 }
 
 _remove_ssl_cert(){
-    rm -rf "${SSL_DIR}"/"${domain}"/key.pem
-    rm -rf "${SSL_DIR}"/"${domain}"/cert.pem
-    rm -rf /root/.acme.sh/"${domain}"
-    sed -i '/https.conf/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate_key/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate /etc/nginx/ssl/server/server.crt;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate_key /etc/nginx/ssl/server/server.key;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a return 404;" "${VHOST_DIR}"/"${domain}".conf
+    [ -n "${domain}" ] || return 1
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem" || {
+        nginx_bak_rollback
+        return 1
+    }
+    rm -f "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem"
+    rm -rf "/root/.acme.sh/${domain:?}"
+    if ! sed -i '/https.conf/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i '/ssl_certificate/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i '/ssl_certificate_key/d' "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a ssl_certificate /etc/nginx/ssl/server/server.crt;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a ssl_certificate_key /etc/nginx/ssl/server/server.key;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a\\    #error_page 404 /hvn_404.html;" "${VHOST_DIR}/${domain}.conf" \
+        || ! sed -i "/listen 443/a\\    # return 404;" "${VHOST_DIR}/${domain}.conf"; then
+        nginx_bak_rollback
+        printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+        return 1
+    fi
 
-    if nginx -t; then
-        _restart_service
+    if nginx_safe_reload stack; then
         clear
+        return 0
+    else
+        printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+        printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+        return 1
     fi
 }
 
@@ -123,7 +137,7 @@ _sign_ssl() {
         if [ -z "${admin_email}" ]; then
             while true
             do
-                read -r -p "${INPUT_EMAIL}" admin_email
+                read -r -p "${INPUT_EMAIL}" admin_email || exit 0
                 echo
                 if [[ "${admin_email}" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,4}$ ]]; then
                     break
@@ -138,13 +152,13 @@ _sign_ssl() {
     fi
 
     if [ -d "/root/.acme.sh/${domain}" ]; then
-        rm -rf /root/.acme.sh/"${domain}"
+        rm -rf "/root/.acme.sh/${domain:?}"
     fi
 
     /root/.acme.sh/acme.sh --upgrade
     clear
 
-    _remove_ssl_cert
+    _remove_ssl_cert || return 1
 
     if [[ -n "${method}" && "${method}" == "cf_api" ]]; then
         # Lay dung gia tri (bo phan "CF_Key=" va dau nhay), tranh export bi long chuoi
@@ -169,6 +183,7 @@ _sign_ssl() {
         fi
     elif [[ -n "${method}" && "${method}" == "cancel" ]]; then
         cancel="${RED}Huy thao tac.${NC}"
+        return 0
     else
         if [ "${domain_type}" == "2" ]; then
             if [ "${ssl_type}" == "1" ]; then
@@ -185,34 +200,38 @@ _sign_ssl() {
         fi
     fi
 
+    nginx_bak_begin || return 1
+    nginx_bak_track "${VHOST_DIR}/${domain}.conf" "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem" || {
+        nginx_bak_rollback
+        return 1
+    }
+
     if [ ! -d "${SSL_DIR}/${domain}" ]; then
-        mkdir -p "${SSL_DIR}"/"${domain}"
+        mkdir -p "${SSL_DIR}"/"${domain}" || {
+            nginx_bak_rollback
+            return 1
+        }
     fi
 
-    if [ -f "${SSL_DIR}/${domain}/key.pem" ]; then
-        rm -rf "${SSL_DIR}"/"${domain}"/key.pem
-    fi
-
-    if [ -f "${SSL_DIR}/${domain}/cert.pem" ]; then
-        rm -rf "${SSL_DIR}"/"${domain}"/cert.pem
-    fi
+    rm -f "${SSL_DIR}/${domain}/key.pem" "${SSL_DIR}/${domain}/cert.pem"
 
     /root/.acme.sh/acme.sh --install-cert -d "${domain}" \
         --key-file "${SSL_DIR}"/"${domain}"/key.pem \
-        --fullchain-file "${SSL_DIR}"/"${domain}"/cert.pem
+        --fullchain-file "${SSL_DIR}"/"${domain}"/cert.pem || {
+        nginx_bak_rollback
+        return 1
+    }
 }
 
 _edit_vhost() {
-    sed -i '/https.conf/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}"/"${domain}".conf
-
-    sed -i '/return 404;/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/error_page 404/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate/d' "${VHOST_DIR}"/"${domain}".conf
-    sed -i '/ssl_certificate_key/d' "${VHOST_DIR}"/"${domain}".conf
-
-    sed -i "/listen 443/a ssl_certificate ${SSL_DIR}/${domain}/cert.pem;" "${VHOST_DIR}"/"${domain}".conf
-    sed -i "/listen 443/a ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;" "${VHOST_DIR}"/"${domain}".conf
+    sed -i '/https.conf/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "/listen 80;/a include ${NGINX_CONF_DIR}/extra/https.conf;" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/return 404;/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/error_page 404/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/ssl_certificate/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i '/ssl_certificate_key/d' "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "/listen 443/a ssl_certificate ${SSL_DIR}/${domain}/cert.pem;" "${VHOST_DIR}/${domain}.conf" \
+        && sed -i "/listen 443/a ssl_certificate_key ${SSL_DIR}/${domain}/key.pem;" "${VHOST_DIR}/${domain}.conf"
 }
 
 _run() {
@@ -234,33 +253,41 @@ _run() {
         fi
 
         if [ -z "${ALERT}" ]; then
-
-            _sign_ssl
-
-            if [ -n "${cancel}" ]; then
+            if ! _sign_ssl; then
+                echo
+                printf "%s\n" "${RED}Cau hinh SSL that bai.${NC}"
+                echo
+                return 1
+            elif [ -n "${cancel}" ]; then
                 clear
                 printf "%s\n" "${cancel}"
             else
                 if [[ -f "${SSL_DIR}/${domain}/key.pem" && -f "${SSL_DIR}/${domain}/cert.pem" && -s "${SSL_DIR}/${domain}/key.pem" && -s "${SSL_DIR}/${domain}/cert.pem" ]]; then
-                    _edit_vhost
+                    if ! _edit_vhost; then
+                        nginx_bak_rollback
+                        printf "%s\n" "${RED}${lang_error_vhost}${NC}"
+                        printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
+                        echo
+                        return 1
+                    fi
                     sleep 2
-                    if nginx -t; then
-                        _restart_service
+                    if nginx_safe_reload stack; then
                         clear
                         echo
                         printf "%s\n" "${GREEN}Cau hinh SSL thanh cong.${NC}"
                         echo
                     else
-                        clear
-                        nginx -t
                         printf "%s\n" "${RED}${lang_error_vhost}${NC}"
                         printf "%s\n" "${RED}${lang_use_rewrite_config}${NC}"
                         echo
+                        return 1
                     fi
                 else
+                    nginx_bak_rollback
                     echo
                     printf "%s\n" "${RED}Cau hinh SSL that bai.${NC}"
                     echo
+                    return 1
                 fi
             fi
         else

@@ -1,0 +1,357 @@
+#!/bin/bash
+
+######################################################################
+#           Auto Install & Optimize LEMP Stack on Ubuntu             #
+#                                                                    #
+#                Author: Sanvv - HOSTVN Technical                    #
+#                  Website: https://hostvn.vn                        #
+#                                                                    #
+#              Please do not remove copyright. Thank!                #
+#  Please do not copy under any circumstance for commercial reason!  #
+######################################################################
+
+source /var/hostvn/menu/validate/rule
+source /var/hostvn/menu/helpers/function
+
+F2B_WHITELIST="/etc/fail2ban/jail.d/zz-whitelist.local"
+NGINX_TRUSTED_PROXY="/etc/nginx/extra/trusted_proxy.conf"
+NGINX_MAIN_CONF="/etc/nginx/nginx.conf"
+BASE_IGNORE_IPS=("127.0.0.1/8" "::1")
+
+# Kiem tra dinh dang IPv4, IPv4/CIDR hoac IPv6(/CIDR) chat che (chong command injection)
+_valid_ip_or_cidr() {
+    local val="$1" ip prefix o1 o2 o3 o4
+    [ -z "${val}" ] && return 1
+    if [[ "${val}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]]; then
+        o1="${BASH_REMATCH[1]}"
+        o2="${BASH_REMATCH[2]}"
+        o3="${BASH_REMATCH[3]}"
+        o4="${BASH_REMATCH[4]}"
+        prefix="${BASH_REMATCH[6]}"
+        (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 )) || return 1
+        if [ -n "${prefix}" ] && (( prefix < 1 || prefix > 32 )); then
+            return 1
+        fi
+        return 0
+    fi
+    # IPv6 co ban (khong chua ky tu dac biet ngoai hex, :, /)
+    if [[ "${val}" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ && "${val}" == *:* ]]; then
+        return 0
+    fi
+    return 1
+}
+
+_read_f2b_custom_ips() {
+    local line tok
+    [ -f "${F2B_WHITELIST}" ] || preserve_f2b_ignoreip >/dev/null 2>&1 || true
+    [ -f "${F2B_WHITELIST}" ] || return 0
+    line=$(grep -m1 -E '^[[:space:]]*ignoreip[[:space:]]*=' "${F2B_WHITELIST}" 2>/dev/null | cut -d'=' -f2- | tr ',' ' ')
+    for tok in ${line}; do
+        case "${tok}" in
+            127.0.0.1|127.0.0.1/8|::1) continue ;;
+            *) echo "${tok}" ;;
+        esac
+    done
+}
+
+_read_proxy_ips() {
+    [ -f "${NGINX_TRUSTED_PROXY}" ] || return 0
+    awk '/^[[:space:]]*set_real_ip_from[[:space:]]+/ { gsub(/;/, "", $2); print $2 }' "${NGINX_TRUSTED_PROXY}" 2>/dev/null
+}
+
+# Ghi lai zz-whitelist.local kem backup -> fail2ban-client -t -> reload (tu rollback neu loi)
+_apply_f2b_whitelist() {
+    local ips=("$@") bak="/tmp/hostvn_f2b_wl_bak_$$" all_list
+    mkdir -p /etc/fail2ban/jail.d
+    [ -f "${F2B_WHITELIST}" ] && cp -a "${F2B_WHITELIST}" "${bak}"
+
+    all_list="${BASE_IGNORE_IPS[*]}"
+    if [ ${#ips[@]} -gt 0 ]; then
+        all_list="${all_list} ${ips[*]}"
+    fi
+
+    cat > "${F2B_WHITELIST}" <<END
+# HostVN Firewall Whitelist - KHONG sua tay neu quan ly qua menu
+# Dat ten zz-*.local de Fail2ban nap sau cung va khong bi update ghi de
+[DEFAULT]
+ignoreip = ${all_list}
+END
+    chmod 644 "${F2B_WHITELIST}"
+
+    if command -v fail2ban-client >/dev/null 2>&1 && ! fail2ban-client -t >/dev/null 2>&1; then
+        printf "${RED}%s${NC}\n" "Loi cu phap Fail2ban! Dang tu dong rollback..."
+        fail2ban-client -t || true
+        if [ -f "${bak}" ]; then
+            mv -f "${bak}" "${F2B_WHITELIST}"
+        else
+            rm -f "${F2B_WHITELIST}"
+        fi
+        return 1
+    fi
+    rm -f "${bak}"
+    systemctl reload fail2ban 2>/dev/null || systemctl restart fail2ban 2>/dev/null
+    return 0
+}
+
+# Ghi lai trusted_proxy.conf + dam bao include trong nginx.conf -> nginx -t -> reload (tu rollback neu loi)
+_apply_nginx_trusted_proxy() {
+    local ips=("$@") bak_proxy="/tmp/hostvn_proxy_bak_$$" bak_main="/tmp/hostvn_nginx_bak_$$" had_proxy=0 modified_main=0 p
+    mkdir -p /etc/nginx/extra
+    if [ -f "${NGINX_TRUSTED_PROXY}" ]; then
+        cp -a "${NGINX_TRUSTED_PROXY}" "${bak_proxy}"
+        had_proxy=1
+    fi
+
+    if [ ${#ips[@]} -eq 0 ]; then
+        rm -f "${NGINX_TRUSTED_PROXY}"
+    else
+        {
+            echo "# Trusted Reverse Proxies (Nginx Proxy LAN / Load Balancer)"
+            echo "# Managed by HostVN Firewall Whitelist - khong bi update ghi de"
+            if ! grep -qE '^[[:space:]]*real_ip_recursive[[:space:]]+' /etc/nginx/extra/cloudflare.conf "${NGINX_MAIN_CONF}" 2>/dev/null; then
+                echo "real_ip_recursive on;"
+            fi
+            for p in "${ips[@]}"; do
+                echo "set_real_ip_from ${p};"
+            done
+        } > "${NGINX_TRUSTED_PROXY}"
+        chmod 644 "${NGINX_TRUSTED_PROXY}"
+
+        # Dam bao /etc/nginx/nginx.conf co dong include trusted_proxy*.conf ngay sau cloudflare.conf
+        if [ -f "${NGINX_MAIN_CONF}" ] && ! grep -q 'trusted_proxy' "${NGINX_MAIN_CONF}"; then
+            cp -a "${NGINX_MAIN_CONF}" "${bak_main}"
+            modified_main=1
+            if grep -q 'include /etc/nginx/extra/cloudflare.conf;' "${NGINX_MAIN_CONF}"; then
+                sed -i '/include \/etc\/nginx\/extra\/cloudflare.conf;/a \    include /etc/nginx/extra/trusted_proxy*.conf;' "${NGINX_MAIN_CONF}"
+            else
+                sed -i '/include \/etc\/nginx\/conf.d\/\*\.conf;/i \    include /etc/nginx/extra/trusted_proxy*.conf;' "${NGINX_MAIN_CONF}"
+            fi
+        fi
+    fi
+
+    if ! nginx -t >/dev/null 2>&1; then
+        printf "${RED}%s${NC}\n" "Loi cu phap Nginx (nginx -t)! Dang tu dong rollback..."
+        nginx -t || true
+        if [ "${had_proxy}" -eq 1 ]; then
+            mv -f "${bak_proxy}" "${NGINX_TRUSTED_PROXY}"
+        else
+            rm -f "${NGINX_TRUSTED_PROXY}"
+        fi
+        if [ "${modified_main}" -eq 1 ] && [ -f "${bak_main}" ]; then
+            mv -f "${bak_main}" "${NGINX_MAIN_CONF}"
+        fi
+        return 1
+    fi
+
+    rm -f "${bak_proxy}" "${bak_main}"
+    systemctl reload nginx 2>/dev/null || systemctl start nginx 2>/dev/null
+    return 0
+}
+
+_show_whitelist() {
+    clear
+    printf "%s=====================================================%s\n" "${GREEN}" "${NC}"
+    printf "%s          Danh sach Whitelist IP hien tai            %s\n" "${GREEN}" "${NC}"
+    printf "%s=====================================================%s\n" "${GREEN}" "${NC}"
+
+    echo
+    printf "%s[1] Fail2ban ignoreip (%s):%s\n" "${GREEN}" "${F2B_WHITELIST}" "${NC}"
+    [ -f "${F2B_WHITELIST}" ] || preserve_f2b_ignoreip >/dev/null 2>&1 || true
+    if [ -f "${F2B_WHITELIST}" ]; then
+        grep -E '^[[:space:]]*ignoreip' "${F2B_WHITELIST}"
+    else
+        echo "  (Chua cau hinh zz-whitelist.local — mac dinh chi co 127.0.0.1/8 ::1)"
+    fi
+
+    echo
+    printf "%s[2] Nginx Trusted Proxy (%s):%s\n" "${GREEN}" "${NGINX_TRUSTED_PROXY}" "${NC}"
+    if [ -f "${NGINX_TRUSTED_PROXY}" ]; then
+        grep -E '^[[:space:]]*(set_real_ip_from|real_ip_recursive)' "${NGINX_TRUSTED_PROXY}"
+    else
+        echo "  (Chua cau hinh Nginx Proxy / LAN Proxy nao)"
+    fi
+
+    echo
+    printf "%s[3] UFW ALLOW theo IP cu the:%s\n" "${GREEN}" "${NC}"
+    if command -v ufw >/dev/null 2>&1; then
+        ufw_out=$(ufw status 2>/dev/null | grep -E 'ALLOW' | grep -v 'Anywhere')
+        if [ -n "${ufw_out}" ]; then
+            echo "${ufw_out}"
+        else
+            echo "  (Chua co rule UFW gioi han theo IP rieng)"
+        fi
+    fi
+    echo
+}
+
+_add_whitelist() {
+    clear
+    local cur_ssh_ip lan_hints ip is_proxy open_ufw port_opt custom_port admin_port ssh_port
+    cur_ssh_ip="${SSH_CLIENT%% *}"
+    lan_hints=$(ip -4 route show scope link 2>/dev/null | awk '{print $1}' | grep -E '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.)' | tr '\n' ' ')
+    admin_port=$(grep -w "admin_port" "${FILE_INFO}" 2>/dev/null | cut -f2 -d'=')
+    ssh_port=$(grep -w "ssh_port" "${FILE_INFO}" 2>/dev/null | cut -f2 -d'=')
+
+    printf "%s=== Them IP / Dai CIDR vao Whitelist ===%s\n" "${GREEN}" "${NC}"
+    [ -n "${cur_ssh_ip}" ] && printf "Goi y - IP SSH hien tai cua ban : %s%s%s\n" "${GREEN}" "${cur_ssh_ip}" "${NC}"
+    [ -n "${lan_hints}" ]  && printf "Goi y - Dai IP LAN cua VPS nay  : %s%s%s\n" "${GREEN}" "${lan_hints}" "${NC}"
+    echo "Vi du hop le: 10.0.0.5  hoac  192.168.1.0/24"
+    echo
+
+    read -r -p "Nhap IP hoac CIDR muon whitelist [Enter = Huy]: " ip
+    [ -z "${ip}" ] && return 0
+
+    if ! _valid_ip_or_cidr "${ip}"; then
+        printf "${RED}%s${NC}\n" "IP/CIDR '${ip}' khong hop le. Huy thao tac."
+        return 1
+    fi
+
+    # 1. Luon them vao Fail2ban zz-whitelist.local + go ban tren toan bo jail
+    mapfile -t cur_f2b < <(_read_f2b_custom_ips)
+    local exists=0 x
+    case "${ip}" in
+        127.0.0.1|127.0.0.1/8|::1) exists=1 ;;
+    esac
+    for x in "${cur_f2b[@]}"; do
+        [ "${x}" = "${ip}" ] && exists=1
+    done
+    [ "${exists}" -eq 0 ] && cur_f2b+=("${ip}")
+
+    if _apply_f2b_whitelist "${cur_f2b[@]}"; then
+        fail2ban-client unban "${ip}" >/dev/null 2>&1 || true
+        printf "${GREEN}%s${NC}\n" "[OK] Da them ${ip} vao Fail2ban whitelist va go ban tren tat ca jail."
+    else
+        return 1
+    fi
+
+    # 2. Tuy chon: Tin cay lam Nginx Reverse Proxy (tranh ban nham & lay dung IP that)
+    echo
+    read -r -p "IP/dai nay co phai Nginx Proxy / Load Balancer (can bap real_ip) khong? (y/n): " is_proxy
+    if [[ "${is_proxy}" =~ ^[yY]$ ]]; then
+        mapfile -t cur_proxy < <(_read_proxy_ips)
+        exists=0
+        for x in "${cur_proxy[@]}"; do
+            [ "${x}" = "${ip}" ] && exists=1
+        done
+        [ "${exists}" -eq 0 ] && cur_proxy+=("${ip}")
+        if _apply_nginx_trusted_proxy "${cur_proxy[@]}"; then
+            printf "${GREEN}%s${NC}\n" "[OK] Da them set_real_ip_from ${ip} vao Nginx va reload an toan."
+        fi
+    fi
+
+    # 3. Tuy chon: Mo port UFW rieng cho IP/dai nay (Least Privilege)
+    echo
+    read -r -p "Co muon mo them port UFW rieng cho ${ip} khong? (y/n): " open_ufw
+    if [[ "${open_ufw}" =~ ^[yY]$ ]]; then
+        echo "Chon port can mo rieng cho ${ip}:"
+        echo "  1. Web HTTP/HTTPS (80, 443) - dung cho Nginx Proxy LAN"
+        echo "  2. Port phpMyAdmin/Admin (${admin_port:-N/A})"
+        echo "  3. Port SSH (${ssh_port:-22})"
+        echo "  4. MariaDB / MySQL (3306)"
+        echo "  5. Nhap so port tuy chon"
+        echo "  0. Bo qua"
+        read -r -p "Nhap lua chon [0-5]: " port_opt
+        case "${port_opt}" in
+            1)
+                ufw allow from "${ip}" to any port 80 proto tcp >/dev/null 2>&1
+                ufw allow from "${ip}" to any port 443 proto tcp >/dev/null 2>&1
+                printf "${GREEN}%s${NC}\n" "[OK] Da mo port 80, 443 TCP tren UFW cho ${ip}."
+                ;;
+            2)
+                if [ -n "${admin_port}" ]; then
+                    ufw allow from "${ip}" to any port "${admin_port}" proto tcp >/dev/null 2>&1
+                    printf "${GREEN}%s${NC}\n" "[OK] Da mo port ${admin_port} TCP tren UFW cho ${ip}."
+                fi
+                ;;
+            3)
+                ufw allow from "${ip}" to any port "${ssh_port:-22}" proto tcp >/dev/null 2>&1
+                printf "${GREEN}%s${NC}\n" "[OK] Da mo port ${ssh_port:-22} TCP tren UFW cho ${ip}."
+                ;;
+            4)
+                ufw allow from "${ip}" to any port 3306 proto tcp >/dev/null 2>&1
+                printf "${GREEN}%s${NC}\n" "[OK] Da mo port 3306 TCP tren UFW cho ${ip}."
+                ;;
+            5)
+                read -r -p "Nhap so port (1-65535): " custom_port
+                if [[ "${custom_port}" =~ ^[0-9]+$ ]] && (( custom_port >= 1 && custom_port <= 65535 )); then
+                    ufw allow from "${ip}" to any port "${custom_port}" proto tcp >/dev/null 2>&1
+                    printf "${GREEN}%s${NC}\n" "[OK] Da mo port ${custom_port} TCP tren UFW cho ${ip}."
+                else
+                    printf "${RED}%s${NC}\n" "So port khong hop le."
+                fi
+                ;;
+        esac
+    fi
+}
+
+_remove_whitelist() {
+    clear
+    mapfile -t all_ips < <({ _read_f2b_custom_ips; _read_proxy_ips; } | grep -v '^$' | sort -u)
+    if [ ${#all_ips[@]} -eq 0 ]; then
+        printf "${RED}%s${NC}\n" "Hien chua co IP tuy chinh nao trong Whitelist (127.0.0.1/8 va ::1 luon duoc giu co dinh)."
+        return 0
+    fi
+
+    echo "Chon IP/CIDR muon xoa khoi Whitelist:"
+    PS3="Nhap lua chon [0 = Thoat]: "
+    local del_ip=""
+    select del_ip in "${all_ips[@]}"; do
+        break
+    done
+    [ -z "${del_ip}" ] && return 0
+
+    case "${del_ip}" in
+        127.0.0.1|127.0.0.1/8|::1)
+            printf "${RED}%s${NC}\n" "Khong duoc phep xoa localhost (${del_ip})."
+            return 1
+            ;;
+    esac
+
+    # Go khoi Fail2ban zz-whitelist.local
+    mapfile -t new_f2b < <(_read_f2b_custom_ips | grep -vxF -- "${del_ip}")
+    _apply_f2b_whitelist "${new_f2b[@]}" && printf "${GREEN}%s${NC}\n" "[OK] Da go ${del_ip} khoi Fail2ban whitelist."
+
+    # Go khoi Nginx trusted_proxy.conf neu co
+    if _read_proxy_ips | grep -qxF -- "${del_ip}"; then
+        mapfile -t new_proxy < <(_read_proxy_ips | grep -vxF -- "${del_ip}")
+        _apply_nginx_trusted_proxy "${new_proxy[@]}" && printf "${GREEN}%s${NC}\n" "[OK] Da go ${del_ip} khoi Nginx trusted_proxy.conf."
+    fi
+
+    # Kiem tra xem UFW co rule ALLOW cho IP nay khong
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -Fq "${del_ip}"; then
+        echo
+        printf "%s\n" "Phat hien rule UFW lien quan den ${del_ip}:"
+        ufw status numbered 2>/dev/null | grep -F "${del_ip}"
+        read -r -p "Ban co muon xoa cac rule UFW ALLOW cua ${del_ip} khong? (y/n): " del_ufw
+        if [[ "${del_ufw}" =~ ^[yY]$ ]]; then
+            # Xoa theo thu tu so lon -> nho de khong bi lech index
+            mapfile -t rule_nums < <(ufw status numbered 2>/dev/null | grep -F "${del_ip}" | grep 'ALLOW' | sed -n 's/^\[\s*\([0-9]\+\)\].*/\1/p' | sort -rn)
+            local rn
+            for rn in "${rule_nums[@]}"; do
+                ufw --force delete "${rn}" >/dev/null 2>&1
+            done
+            printf "${GREEN}%s${NC}\n" "[OK] Da go cac rule UFW ALLOW cua ${del_ip}."
+        fi
+    fi
+}
+
+WL_CHOICE=1
+while [ "${WL_CHOICE}" != "0" ]; do
+    clear
+    printf "%s=====================================================%s\n" "${GREEN}" "${NC}"
+    printf "%s     Quan ly Whitelist IP (Fail2ban / Proxy / UFW)   %s\n" "${GREEN}" "${NC}"
+    printf "%s=====================================================%s\n" "${GREEN}" "${NC}"
+    printf "${GREEN}%s${NC}\n" "1. Xem danh sach Whitelist hien tai"
+    printf "${GREEN}%s${NC}\n" "2. Them IP / Dai LAN / Nginx Proxy vao Whitelist"
+    printf "${GREEN}%s${NC}\n" "3. Xoa IP / Dai LAN khoi Whitelist"
+    printf "${GREEN}%s${NC}\n" "0. Quay lai menu Firewall"
+    printf "%s=====================================================%s\n" "${GREEN}" "${NC}"
+    read -r -p " Nhap lua chon cua ban [0-3]: " WL_CHOICE || exit 0
+    case "${WL_CHOICE}" in
+        1) _show_whitelist; read -r -p "Nhan Enter de tiep tuc..." _ ;;
+        2) _add_whitelist; echo; read -r -p "Nhan Enter de tiep tuc..." _ ;;
+        3) _remove_whitelist; echo; read -r -p "Nhan Enter de tiep tuc..." _ ;;
+        0) clear; menu_firewall; break ;;
+        *) printf "${RED}%s${NC}\n" "Lua chon khong chinh xac."; sleep 1 ;;
+    esac
+done

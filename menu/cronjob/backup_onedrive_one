@@ -15,37 +15,97 @@ source /var/hostvn/.hostvn.conf
 source /var/hostvn/menu/helpers/variable_common
 onedrive_folder_name=$(grep -w "onedrive_folder_name" "${FILE_INFO}" | cut -f2 -d'=')
 
-for domains in "${BASH_DIR}"/onedrive/*; do
-    domain=$(echo "$domains" | cut -f5 -d'/')
-    if [[ -f "${USER_DIR}/.${domain}.conf" ]]; then
-        user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-        db_name=$(grep -w "db_name" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
-        if [[ ! -d "/home/backup/${CURRENT_DATE}/${domain}" ]]; then
-            mkdir -p /home/backup/"${CURRENT_DATE}"/"${domain}"
-        fi
-        rm -rf /home/backup/"${CURRENT_DATE}"/"${domain}"/*
-        cd /home/backup/"${CURRENT_DATE}"/"${domain}" || exit
-        mysqldump -uadmin -p"${mysql_pwd}" "${db_name}" | gzip > "${db_name}".sql.gz
+LOG="/var/log/rclone.log"
+TARGET_DOMAIN="$1"
 
-        cd /home/"${user}"/"${domain}" || exit
-        if [[ ! -f "/home/${user}/${domain}/public_html/wp-config.php" && -f "/home/${user}/${domain}/wp-config.php" ]]; then
-            cp /home/"${user}"/"${domain}"/wp-config.php /home/"${user}"/"${domain}"/public_html/wp-config.php
-        fi
+exec 9>/var/lock/hostvn_cloud_backup.lock
+flock 9
 
-        if [ -d "/home/${user}/${domain}/public_html/storage" ]; then
-            tar -cpzvf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${domain}".tar.gz \
-                --exclude "public_html/storage/framework/cache" --exclude "public_html/storage/framework/views" public_html
-        else
-            tar -cpzvf /home/backup/"${CURRENT_DATE}"/"${domain}"/"${domain}".tar.gz \
-                --exclude "public_html/wp-content/cache" public_html
-        fi
+# Kiem tra remote onedrive co ton tai khong
+if ! rclone listremotes 2>/dev/null | grep -q "^onedrive:"; then
+    echo "[$(date)] ERROR: Remote 'onedrive' khong ton tai trong rclone config. Huy backup." >> "${LOG}"
+    exit 1
+fi
 
-        rclone copy /home/backup/"${CURRENT_DATE}"/"${domain}" "onedrive:${onedrive_folder_name}/${IPADDRESS}/${CURRENT_DATE}/${domain}" --bwlimit 30M >> /var/log/rclone.log 2>&1
-        rclone -q --min-age "${backup_num}"d delete "onedrive:${onedrive_folder_name}/${IPADDRESS}/${CURRENT_DATE}" >> /var/log/rclone.log 2>&1
-        rclone -q --min-age "${backup_num}"d rmdirs "onedrive:${onedrive_folder_name}/${IPADDRESS}/${CURRENT_DATE}" >> /var/log/rclone.log 2>&1
-        rm -rf /home/backup/"${CURRENT_DATE}"/"${domain}"
-        if [[ -f "/home/${user}/${domain}/public_html/wp-config.php" && -f "/home/${user}/${domain}/wp-config.php" ]]; then
-            rm -rf /home/"${user}"/"${domain}"/public_html/wp-config.php
+_backup_single_domain() {
+    local domain="$1"
+    local cfg_file="${BASH_DIR}/onedrive/${domain}"
+    if [ ! -f "${cfg_file}" ]; then
+        echo "[$(date)] ERROR: Khong tim thay cau hinh cron OneDrive cho ${domain} (${cfg_file})." >> "${LOG}"
+        return 1
+    fi
+    if [[ ! -f "${USER_DIR}/.${domain}.conf" ]]; then
+        echo "[$(date)] ERROR: Khong tim thay cau hinh website cho ${domain} (${USER_DIR}/.${domain}.conf)." >> "${LOG}"
+        return 1
+    fi
+
+    local d_backup_num user db_name backup_dir tar_rc
+    d_backup_num=$(grep -w '^backup_num' "${cfg_file}" 2>/dev/null | cut -f2 -d'=')
+    [ -z "${d_backup_num}" ] && d_backup_num="${backup_num}"
+
+    user=$(grep -w "username" "${USER_DIR}/.${domain}.conf" | cut -f2 -d'=')
+    db_name=$(grep -w "db_name" "${USER_DIR}/.${domain}.conf" 2>/dev/null | cut -f2 -d'=')
+
+    backup_dir="/home/backup/${CURRENT_DATE}/${domain}"
+    mkdir -p "${backup_dir}"
+    rm -rf "${backup_dir:?}"/*
+
+    # Dump database (neu co)
+    if [ -n "${db_name}" ]; then
+        cd "${backup_dir}" || return 1
+        mariadb-dump -uadmin -p"${mysql_pwd}" "${db_name}" 2>/dev/null | gzip > "${db_name}".sql.gz
+        if [ "${PIPESTATUS[0]}" -ne 0 ] || [ ! -s "${db_name}.sql.gz" ]; then
+            rm -f "${db_name}.sql.gz"
+            echo "[$(date)] WARN: ${domain} - Dump database '${db_name}' that bai (bo qua file sql rong)." >> "${LOG}"
         fi
     fi
-done
+
+    # Nen source code
+    cd /home/"${user}"/"${domain}" || return 1
+    if [[ ! -f "/home/${user}/${domain}/public_html/wp-config.php" && -f "/home/${user}/${domain}/wp-config.php" ]]; then
+        cp /home/"${user}"/"${domain}"/wp-config.php /home/"${user}"/"${domain}"/public_html/wp-config.php
+    fi
+    if [ -d "/home/${user}/${domain}/public_html/storage" ]; then
+        tar -cpzf "${backup_dir}/${domain}.tar.gz" \
+            --exclude "public_html/storage/framework/cache" --exclude "public_html/storage/framework/views" public_html
+        tar_rc=$?
+    else
+        tar -cpzf "${backup_dir}/${domain}.tar.gz" \
+            --exclude "public_html/wp-content/cache" public_html
+        tar_rc=$?
+    fi
+
+    # Don dep wp-config.php tam ngay sau khi nen
+    if [[ -f "/home/${user}/${domain}/public_html/wp-config.php" && -f "/home/${user}/${domain}/wp-config.php" ]]; then
+        rm -rf /home/"${user}"/"${domain}"/public_html/wp-config.php
+    fi
+
+    if [ "${tar_rc}" -ge 2 ] || [ ! -s "${backup_dir}/${domain}.tar.gz" ]; then
+        echo "[$(date)] ERROR: ${domain} - Nen ma nguon that bai (tar exit=${tar_rc}). Huy upload OneDrive." >> "${LOG}"
+        return 1
+    fi
+
+    # Upload len OneDrive theo cau truc <IP>/<domain>/<ngay> - CHI xoa local khi upload thanh cong
+    if rclone copy "${backup_dir}" "onedrive:${onedrive_folder_name}/${IPADDRESS}/${domain}/${CURRENT_DATE}" --bwlimit 30M >> "${LOG}" 2>&1; then
+        rm -rf "${backup_dir}"
+        echo "[$(date)] OK: ${domain} - Upload OneDrive thanh cong (${domain}/${CURRENT_DATE})." >> "${LOG}"
+    else
+        echo "[$(date)] ERROR: ${domain} - Upload OneDrive that bai. Giu lai backup local tai ${backup_dir}" >> "${LOG}"
+    fi
+
+    # Xoa backup cu cua rieng ten mien nay tren OneDrive (<IP>/<domain>/<ngay>)
+    if [[ -n "${d_backup_num}" && "${d_backup_num}" =~ ^[0-9]+$ ]]; then
+        rclone -q --min-age "${d_backup_num}"d delete "onedrive:${onedrive_folder_name}/${IPADDRESS}/${domain}" >> "${LOG}" 2>&1
+        rclone -q --min-age "${d_backup_num}"d rmdirs --leave-root "onedrive:${onedrive_folder_name}/${IPADDRESS}/${domain}" >> "${LOG}" 2>&1
+    fi
+}
+
+if [ -n "${TARGET_DOMAIN}" ]; then
+    _backup_single_domain "${TARGET_DOMAIN}"
+else
+    for domains in "${BASH_DIR}"/onedrive/*; do
+        [ -f "${domains}" ] || continue
+        domain=$(basename "${domains}")
+        _backup_single_domain "${domain}"
+    done
+fi
