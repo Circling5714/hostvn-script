@@ -544,7 +544,7 @@ with open(rows_path, "r", encoding="utf-8") as fh:
             print(f"  [{dom}] ID={uid} user={ulogin} email={uemail} reg={ureg}")
 
 payload = {
-    "created_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "sites": sites,
 }
 with open(out_path, "w", encoding="utf-8") as fh:
@@ -663,6 +663,9 @@ PY
 COVERAGE_SECTION=""
 IMAV_SECTION=""
 DB_SECTION=""
+DB_ONLY_SECTION=""
+UPLOADS_SECTION=""
+HTACCESS_NOISE=()
 ERR_LINES=()
 
 # Load optional HEARTBEAT_URL
@@ -1195,11 +1198,12 @@ if stale:
     lines.append(f"STALE_ERR: Co {len(stale)} site qua han quet (nguong {stale_limit} ngay): " + ", ".join(top5))
 
 lines.append(
-    f"COV_LINE: [Pham vi quet] Hom nay: {len(selected)}/{total_sites} site (batch={batch_label}/ngay, dot={wave_size} site). "
-    f"Chu ky day du: ~{cycle_days} ngay. Site cu nhat chua quet lai: {oldest_dom} ({oldest_str})."
+    f"COV_LINE: [Pham vi] {len(selected)}/{total_sites} site (batch={batch_label}/ngay, dot={wave_size}) | "
+    f"Chu ky: ~{cycle_days} ngay | Cu nhat: {oldest_dom} ({oldest_str})"
 )
-for p in selected:
-    lines.append(f"COV_LINE: - {path_to_domain(p)}")
+if selected:
+    dom_list = ", ".join(path_to_domain(p) for p in selected)
+    lines.append(f"COV_LINE: Da quet: {dom_list}")
 
 with open(out_cov_path, "w", encoding="utf-8") as fh:
     for ln in lines:
@@ -1321,14 +1325,28 @@ PY
         mal_parsed=""
         mal_rc=0
         mal_parsed=$(python3 - "${mal_pages_file}" "${SCAN_PATH}" <<'PY'
-import json, sys
+import json, re, sys
+from collections import defaultdict
 
 pages_path = sys.argv[1]
 flt = sys.argv[2].rstrip("/")
 ignored = {"cleaned", "ignored", "cleanup_done", "false_positive"}
 seen = set()
-findings = []
+by_domain = defaultdict(list)
 total_active = 0
+matched_count = 0
+
+def split_domain_rel(fpath):
+    m = re.match(r"^/home/[^/]+/([^/]+)/public_html/(?:wp-content/)?(.+)$", fpath)
+    if m:
+        return m.group(1), m.group(2)
+    return "server", fpath
+
+def short_sig(sig):
+    s = sig.split(",")[0]
+    s = re.sub(r"^SMW-(?:INJ|BLKH-SA)-(?:CLOUDAV-)?(?:[0-9]+-)?", "", s)
+    s = re.sub(r"-[0-9]+(?:-[0-9]+)?$", "", s)
+    return s or sig
 
 with open(pages_path, "r", encoding="utf-8") as fh:
     for line in fh:
@@ -1354,26 +1372,36 @@ with open(pages_path, "r", encoding="utf-8") as fh:
         if flt and not (fpath == flt or fpath.startswith(flt + "/")):
             continue
         sig = str(it.get("type") or it.get("signature") or it.get("malware_type") or it.get("reason") or "malware")
-        findings.append(f"- {fpath} [{sig}] ({st})")
+        dom, rel = split_domain_rel(fpath)
+        by_domain[dom].append((rel, short_sig(sig), st))
+        matched_count += 1
 
-print(f"COUNT={len(findings)} TOTAL={total_active}")
-for ln in findings:
-    print(ln)
+print(f"COUNT={matched_count} TOTAL={total_active} SITES={len(by_domain)}")
+for dom in sorted(by_domain.keys()):
+    entries = by_domain[dom]
+    if len(entries) == 1:
+        rel, ssig, _ = entries[0]
+        print(f"• {dom}: {rel} [{ssig}]")
+    else:
+        print(f"• {dom} ({len(entries)} file):")
+        for rel, ssig, _ in entries:
+            print(f"  - {rel} [{ssig}]")
 PY
 ) || mal_rc=$?
         hdr_line=$(printf '%s\n' "${mal_parsed}" | head -n 1)
-        if [[ ${mal_rc} -ne 0 || ! "${hdr_line}" =~ ^COUNT=([0-9]+)[[:space:]]+TOTAL=([0-9]+)$ ]]; then
+        if [[ ${mal_rc} -ne 0 || ! "${hdr_line}" =~ ^COUNT=([0-9]+)[[:space:]]+TOTAL=([0-9]+)[[:space:]]+SITES=([0-9]+)$ ]]; then
             SCAN_ERRORS=$((SCAN_ERRORS + 1))
             ERR_LINES+=("- Loi tong hop danh sach malicious tu ImunifyAV.")
         else
             imav_cnt="${BASH_REMATCH[1]}"
             imav_tot="${BASH_REMATCH[2]}"
+            imav_sites="${BASH_REMATCH[3]}"
             TOTAL_FINDINGS=$((TOTAL_FINDINGS + imav_cnt))
             mal_body=$(printf '%s\n' "${mal_parsed}" | tail -n +2)
             if [[ -n "${SCAN_PATH}" ]]; then
-                IMAV_SECTION="[ImunifyAV] Tim thay ${imav_cnt} file nhiem trong ${SCAN_PATH} (tong active toan server: ${imav_tot})"
+                IMAV_SECTION="[IMUNIFYAV] (${imav_cnt} file trong ${SCAN_PATH} | toan server: ${imav_tot})"
             else
-                IMAV_SECTION="[ImunifyAV] Tim thay ${imav_cnt} file nhiem"
+                IMAV_SECTION="[IMUNIFYAV] (${imav_cnt} file / ${imav_sites} site)"
             fi
             if [[ -n "${mal_body}" ]]; then
                 IMAV_SECTION="${IMAV_SECTION}"$'\n'"${mal_body}"
@@ -1619,6 +1647,7 @@ PY
     fi
 
     # 4. Recent uploads/ & mu-plugins/ file scan (-ctime -7 + content verification)
+    HTACCESS_NOISE=()
     up_out=""
     up_rc=0
     up_out=$(
@@ -1637,6 +1666,7 @@ PY
             done
         } | python3 -c '
 import os, re, sys
+from collections import defaultdict
 
 BENIGN_INDEX = {
     "<?php // Silence is golden.",
@@ -1656,6 +1686,20 @@ FORBIDDEN_FUNCS = (
     "popen(", "proc_open(", "base64_decode(", "gzinflate(", "str_rot13(",
     "create_function(", "call_user_func",
 )
+
+HTACCESS_DANGER_RE = re.compile(
+    r"(sethandler|addhandler|addtype|auto_prepend_file|auto_append_file|php_value|php_flag|application/x-httpd-php)",
+    re.I,
+)
+
+def split_domain_rel(fpath):
+    m = re.match(r"^/home/[^/]+/([^/]+)/public_html/(?:wp-content/)?(.+)$", fpath)
+    if m:
+        return m.group(1), m.group(2)
+    return "server", fpath
+
+flagged = defaultdict(list)
+noise = []
 
 raw = sys.stdin.buffer.read()
 for entry in raw.split(b"\0"):
@@ -1688,55 +1732,96 @@ for entry in raw.split(b"\0"):
         except OSError:
             pass
 
-    print(path)
+    if in_uploads and base == ".htaccess":
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                text = fh.read()
+            if not HTACCESS_DANGER_RE.search(text):
+                noise.append(path)
+                continue
+        except OSError:
+            pass
+
+    dom, rel = split_domain_rel(path)
+    flagged[dom].append(rel)
+
+flag_cnt = sum(len(v) for v in flagged.values())
+print(f"META: FLAG={flag_cnt} NOISE={len(noise)}")
+for dom in sorted(flagged.keys()):
+    rels = flagged[dom]
+    if len(rels) == 1:
+        print(f"FLAG: • {dom}: {rels[0]}")
+    else:
+        print(f"FLAG: • {dom} ({len(rels)} file):")
+        for rel in rels:
+            print(f"FLAG:   - {rel}")
+for np in noise:
+    print(f"NOISE: {np}")
 '
     ) || up_rc=$?
+    up_cnt=0
     if [[ ${up_rc} -ne 0 ]]; then
         SCAN_ERRORS=$((SCAN_ERRORS + 1))
         ERR_LINES+=("- Loi quet file uploads/mu-plugins (exit ${up_rc}).")
     else
-        while IFS= read -r fpath; do
-            [[ -n "${fpath}" ]] && UPLOAD_PHP_FINDINGS+=("- ${fpath}")
+        while IFS= read -r line; do
+            if [[ "${line}" =~ ^META:\ FLAG=([0-9]+)\ NOISE=([0-9]+)$ ]]; then
+                up_cnt="${BASH_REMATCH[1]}"
+            elif [[ "${line}" == FLAG:\ * ]]; then
+                UPLOAD_PHP_FINDINGS+=("${line#FLAG: }")
+            elif [[ "${line}" == NOISE:\ * ]]; then
+                HTACCESS_NOISE+=("${line#NOISE: }")
+            fi
         done <<< "${up_out}"
     fi
 
     db_cnt=${#DB_FINDINGS[@]}
-    up_cnt=${#UPLOAD_PHP_FINDINGS[@]}
+    noise_cnt=${#HTACCESS_NOISE[@]}
     TOTAL_FINDINGS=$((TOTAL_FINDINGS + db_cnt + up_cnt))
 
-    DB_SECTION="[WordPress DB Audit] Phat hien: ${db_cnt}"
+    DB_ONLY_SECTION="[NGHIEM TRONG - DB AUDIT] (${db_cnt})"
     if [[ ${db_cnt} -gt 0 ]]; then
-        DB_SECTION="${DB_SECTION}"$'\n'"$(printf '%s\n' "${DB_FINDINGS[@]}")"
+        DB_ONLY_SECTION="${DB_ONLY_SECTION}"$'\n'"$(printf '%s\n' "${DB_FINDINGS[@]}")"
     fi
-    DB_SECTION="${DB_SECTION}"$'\n'"[Uploads/MU-Plugins (<7 ngay ctime)] Phat hien: ${up_cnt}"
-    if [[ ${up_cnt} -gt 0 ]]; then
-        DB_SECTION="${DB_SECTION}"$'\n'"$(printf '%s\n' "${UPLOAD_PHP_FINDINGS[@]}")"
+    UPLOADS_SECTION="[UPLOADS / MU-PLUGINS] (${up_cnt} file can xem)"
+    if [[ ${#UPLOAD_PHP_FINDINGS[@]} -gt 0 ]]; then
+        UPLOADS_SECTION="${UPLOADS_SECTION}"$'\n'"$(printf '%s\n' "${UPLOAD_PHP_FINDINGS[@]}")"
     fi
+    if [[ ${noise_cnt} -gt 0 ]]; then
+        UPLOADS_SECTION="${UPLOADS_SECTION}"$'\n'"(.htaccess vo hai bo qua: ${noise_cnt} file — xem chi tiet trong log)"
+    fi
+    DB_SECTION="${DB_ONLY_SECTION}"$'\n\n'"${UPLOADS_SECTION}"
 fi
 
 # --------------------------------------------------------------------------- #
 # Part 3: Logging, Notification & Heartbeat
 # --------------------------------------------------------------------------- #
 NOW_STR=$(date '+%Y-%m-%d %H:%M:%S')
-REPORT="[HostVN] Bao cao quet Malware - ${HOST_NAME} (${SERVER_IP})
-Thoi gian: ${NOW_STR}
-Tong phat hien: ${TOTAL_FINDINGS} | Loi quet: ${SCAN_ERRORS}"
+REPORT="[HostVN] Malware Alert - ${HOST_NAME} (${SERVER_IP})
+${NOW_STR} | Phat hien: ${TOTAL_FINDINGS} | Loi: ${SCAN_ERRORS}"
 
 if [[ -n "${COVERAGE_SECTION}" ]]; then
-    REPORT="${REPORT}"$'\n\n'"${COVERAGE_SECTION}"
+    REPORT="${REPORT}"$'\n'"${COVERAGE_SECTION}"
+fi
+if [[ -n "${DB_ONLY_SECTION:-}" ]]; then
+    REPORT="${REPORT}"$'\n\n'"${DB_ONLY_SECTION}"
 fi
 if [[ -n "${IMAV_SECTION}" ]]; then
     REPORT="${REPORT}"$'\n\n'"${IMAV_SECTION}"
 fi
-if [[ -n "${DB_SECTION}" ]]; then
-    REPORT="${REPORT}"$'\n\n'"${DB_SECTION}"
+if [[ -n "${UPLOADS_SECTION:-}" ]]; then
+    REPORT="${REPORT}"$'\n\n'"${UPLOADS_SECTION}"
 fi
 if [[ ${#ERR_LINES[@]} -gt 0 ]]; then
-    REPORT="${REPORT}"$'\n\n'"[Loi]"$'\n'"$(printf '%s\n' "${ERR_LINES[@]}")"
+    REPORT="${REPORT}"$'\n\n'"[LOI]"$'\n'"$(printf '%s\n' "${ERR_LINES[@]}")"
 fi
 REPORT="${REPORT}"$'\n\n'"Luu y: Che do Free chi canh bao, khong tu dong xoa. Vui long kiem tra va don tay."
 
-(umask 077; printf '%s\n' "${REPORT}" > /var/log/hostvn-imav-alert.log)
+FULL_LOG="${REPORT}"
+if [[ ${#HTACCESS_NOISE[@]} -gt 0 ]]; then
+    FULL_LOG="${FULL_LOG}"$'\n\n'"[Chi tiet .htaccess vo hai da loc (${#HTACCESS_NOISE[@]})]"$'\n'"$(printf '%s\n' "${HTACCESS_NOISE[@]}")"
+fi
+(umask 077; printf '%s\n' "${FULL_LOG}" > /var/log/hostvn-imav-alert.log)
 chmod 600 /var/log/hostvn-imav-alert.log 2>/dev/null || true
 
 if [[ ${MANUAL} -eq 1 ]]; then
